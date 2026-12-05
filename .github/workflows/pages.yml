@@ -1,0 +1,91 @@
+# Deploys web/ to GitHub Pages (https://spelabs-ai.github.io/tstt/) along with the Tiny model and the chunked
+# Accurate model (<= 24 MiB chunks + SHA-256 manifest, converted directly from NVIDIA's CC-BY-4.0 checkpoints).
+#
+# In repository Settings -> Pages, set Source to "GitHub Actions".
+# Skipped automatically on push while the repository is private (free orgs require a public repo for Pages);
+# trigger manually via Actions -> pages -> Run workflow once Pages is enabled.
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "tools/convert.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Converter dependencies (CPU-only torch)
+        run: pip install numpy pyyaml torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: Assemble static site
+        run: |
+          mkdir -p _site/models
+          cp -R web/* _site/
+          rm -rf _site/tests _site/tools _site/serve.py
+          touch _site/.nojekyll
+      - name: Convert NVIDIA checkpoints for in-browser inference
+        run: |
+          mkdir -p /tmp/models/tiny /tmp/models/accurate
+          curl -fL https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
+            | tar -x -C /tmp/models/tiny
+          python tools/convert.py /tmp/models/tiny _site/models/ctc_small.q8.tstt --quant q8 --fold-ln
+
+          curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
+            | tar -x -C /tmp/models/accurate
+          python tools/convert.py /tmp/models/accurate /tmp/accurate.q8.tstt --quant q8 --fold-ln --tdt
+          python web/tools/split_model.py /tmp/accurate.q8.tstt _site/models
+
+          cat > _site/models/MODELS-LICENSE.txt <<'EOF'
+          tstt models: attribution and licence
+          ====================================
+
+          ctc_small.q8.tstt and accurate.q8.tstt.* are converted (int8-quantized) versions of NVIDIA's NeMo speech
+          recognition checkpoints. The models are NVIDIA's work; tstt only converts and runs them.
+
+            ctc_small.q8.tstt   nvidia/stt_en_conformer_ctc_small
+                                https://huggingface.co/nvidia/stt_en_conformer_ctc_small
+            accurate.q8.tstt.*  nvidia/parakeet-tdt_ctc-110m
+                                https://huggingface.co/nvidia/parakeet-tdt_ctc-110m
+
+          Both checkpoints are published by NVIDIA under the Creative Commons Attribution 4.0 International licence
+          (CC-BY-4.0), https://creativecommons.org/licenses/by/4.0/ , as stated on their model cards.
+
+          Changes made: the weights were converted to the .tstt format with tools/convert.py of
+          https://github.com/spelabs-ai/tstt (layer norms folded into the following linear layers, weights quantized
+          to int8 per output channel; accurate.q8.tstt split into <= 24 MiB chunks with web/tools/split_model.py).
+          NVIDIA does not endorse tstt.
+          EOF
+          ls -lh _site/ _site/models/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
