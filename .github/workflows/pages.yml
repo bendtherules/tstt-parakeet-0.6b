@@ -1,5 +1,5 @@
-# Deploys web/ to GitHub Pages (https://spelabs-ai.github.io/tstt/) along with the Tiny model and the chunked
-# Accurate model (<= 24 MiB chunks + SHA-256 manifest, converted directly from NVIDIA's CC-BY-4.0 checkpoints).
+# Deploys web/ to GitHub Pages (https://tstt.spelabs.ai/ and https://spelabs-ai.github.io/tstt/) along with the Tiny
+# model and the chunked Accurate model (<= 24 MiB chunks + SHA-256 manifest, converted from NVIDIA's CC-BY-4.0 checkpoints).
 #
 # In repository Settings -> Pages, set Source to "GitHub Actions".
 # Skipped automatically on push while the repository is private (free orgs require a public repo for Pages);

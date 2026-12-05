@@ -62,8 +62,8 @@ i=0; until curl -fs "http://127.0.0.1:$port/health" > "$work/health" 2>/dev/null
 if grep -q '"ok":true' "$work/health" 2>/dev/null; then ok "curl | sh started tstt serve on 127.0.0.1:$port: $(cat "$work/health")"
 else bad "server did not start"; cat "$work/out4"; fi
 if [ -n "$wav" ]; then
-    if python3 "$here/tests/ws_client.py" --port "$port" --pace 0 --origin https://spelabs-ai.github.io "$wav" > "$work/ws.json"; then
-        ok "WebSocket session (origin https://spelabs-ai.github.io): $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["model"], "|", d["finals"], "finals |", d["text"][:100])' "$work/ws.json")"
+    if python3 "$here/tests/ws_client.py" --port "$port" --pace 0 --origin https://tstt.spelabs.ai "$wav" > "$work/ws.json"; then
+        ok "WebSocket session (origin https://tstt.spelabs.ai): $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["model"], "|", d["finals"], "finals |", d["text"][:100])' "$work/ws.json")"
     else bad "WebSocket session"; cat "$work/ws.json"; fi
 fi
 pkill -f "$H3/.tstt/bin/tstt serve" 2>/dev/null || true

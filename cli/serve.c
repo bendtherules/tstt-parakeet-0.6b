@@ -45,8 +45,9 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-#define WEB_APP_URL "https://spelabs-ai.github.io/tstt/"
-static const char *WEB_ORIGINS[] = {"https://spelabs-ai.github.io", "http://127.0.0.1:8000", "http://localhost:8000"};
+#define WEB_APP_URL "https://tstt.spelabs.ai/"
+static const char *WEB_ORIGINS[] = {"https://tstt.spelabs.ai", "https://spelabs-ai.github.io",
+                                    "http://127.0.0.1:8000", "http://localhost:8000"};
 #define MAX_MODELS 64
 #define MAX_ORIGINS 32
 #define MAX_CONNS 16

@@ -232,10 +232,12 @@ def main():
     check(get(port, "/health")[0] == 200, "6 slow clients holding half a request: others are still served")
 
     # ---------------------------------------------------------------- handshake / origins
-    for origin, want in [("https://spelabs-ai.github.io", 101), ("http://127.0.0.1:8000", 101), ("http://localhost:8000", 101),
+    for origin, want in [("https://tstt.spelabs.ai", 101), ("https://spelabs-ai.github.io", 101),
+                         ("http://127.0.0.1:8000", 101), ("http://localhost:8000", 101),
                          (f"http://127.0.0.1:{port}", 101), ("http://127.0.0.1:9999", 101), (None, 101),
-                         ("https://evil.example", 403), ("null", 403), ("https://spelabs-ai.github.io.evil.example", 403),
-                         ("http://127.0.0.1:8001", 403), ("https://SPELABS-AI.github.io", 403)]:
+                         ("https://evil.example", 403), ("null", 403), ("https://tstt.spelabs.ai.evil.example", 403),
+                         ("https://spelabs-ai.github.io.evil.example", 403), ("http://127.0.0.1:8001", 403),
+                         ("https://TSTT.SPELABS.AI", 403), ("https://SPELABS-AI.github.io", 403)]:
         ws = WS(port, origin)
         check(ws.status == want, f"origin {origin}: {ws.status} (want {want})")
         ws.close()

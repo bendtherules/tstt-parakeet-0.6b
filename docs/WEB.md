@@ -1,6 +1,6 @@
 # Web app
 
-`web/` is a static page, meant for GitHub Pages at https://spelabs-ai.github.io/tstt/. It transcribes your
+`web/` is a static page, hosted on GitHub Pages at https://tstt.spelabs.ai/ (and https://spelabs-ai.github.io/tstt/). It transcribes your
 microphone with tstt, and you pick where the engine runs:
 
 | Tab | Engine | What goes over the network |
@@ -62,10 +62,11 @@ For the **Local app** tab, start the local app in another terminal:
 make && build/tstt serve        # models from models/ (the Accurate int8 model if present, else Tiny)
 ```
 
-`tstt serve` accepts WebSocket connections from https://spelabs-ai.github.io and from the dev server
+`tstt serve` accepts WebSocket connections from https://tstt.spelabs.ai, https://spelabs-ai.github.io, and from the dev server
 (http://127.0.0.1:8000, http://localhost:8000). It always listens on 127.0.0.1 only. A page from any other origin is
-refused (HTTP 403 on the WebSocket handshake). To allow another origin, pass `--allow-origin http://127.0.0.1:9000`;
-the flag can be repeated. For another port, use `--port 9000` and open the page with `?port=9000`. `demo/run.sh --web`
+refused (HTTP 403 on the WebSocket handshake). To allow another origin (for self-hosting `web/` on your own domain),
+pass `--allow-origin https://your-domain.example` (repeatable). For another port, use `--port 9000` and open the page
+with `?port=9000`. `demo/run.sh --web`
 does the same as `make && build/tstt serve` (it used to start `demo/server.py --web`, which still works). The section
 below has the details.
 
@@ -81,8 +82,8 @@ URL parameters, for testing: `?mode=browser|local`, `?port=N`, `?variant=simd128
 **For users.** One line on macOS or Linux, no compiler, Python or sudo:
 
 ```sh
-curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh                   # Tiny model (14 MB)
-curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh -s -- --accurate  # + Accurate (117 MB)
+curl -fsSL https://tstt.spelabs.ai/install.sh | sh                   # Tiny model (14 MB)
+curl -fsSL https://tstt.spelabs.ai/install.sh | sh -s -- --accurate  # + Accurate (117 MB)
 ```
 
 `web/install.sh` (served by GitHub Pages next to the page) detects the OS and CPU (`uname`; an x86_64 shell under
@@ -91,7 +92,7 @@ Rosetta gets the arm64 binary), downloads `SHA256SUMS`, the binary `tstt-<os>-<a
 installing anything, puts the binary in `~/.tstt/bin` and the models in `~/.tstt/models`, and runs `tstt serve`.
 Run interactively, it asks whether to add the Accurate model; through a pipe with no terminal it installs Tiny only.
 Re-running it updates the binary and skips models that are already there. Flags: `--accurate`, `--tiny`,
-`--no-start`, `--port N`, `--dir DIR`. Environment: `TSTT_DOWNLOAD_BASE` (another mirror, e.g. a local
+`--no-start`, `--port N`, `--allow-origin URL` (repeatable, forwarded to `tstt serve`), `--dir DIR`. Environment: `TSTT_DOWNLOAD_BASE` (another mirror, e.g. a local
 `python3 -m http.server` for testing), `TSTT_VERSION` (a release tag instead of the latest), `TSTT_HOME`. The page's
 "Local app" card shows the one-liner with a Copy button, `~/.tstt/bin/tstt serve` for next time, and
 `make && build/tstt serve` for a clone; with `?port=N` the commands get `--port N`.
@@ -110,9 +111,10 @@ the web app is told (`web_default` in `hello`) to use the Accurate int8 model if
 is loaded at start (mmap, a few ms). Threads: 4 (at most the number of cores − 1); see the numbers below. `GET /` is a
 short page pointing to the web app; `GET /health` a JSON status line.
 
-**Security.** It binds 127.0.0.1 only. A browser must send an allowed `Origin`: https://spelabs-ai.github.io,
-http://127.0.0.1:8000, http://localhost:8000, the server's own origin, and any `--allow-origin`; anything else gets
-403 (exact string match, so `https://spelabs-ai.github.io.evil.example` or `null` are refused). Clients without an
+**Security.** It binds 127.0.0.1 only. A browser must send an allowed `Origin`: https://tstt.spelabs.ai,
+https://spelabs-ai.github.io, http://127.0.0.1:8000, http://localhost:8000, the server's own origin, and any
+`--allow-origin`; anything else gets 403 (exact string match, so `https://tstt.spelabs.ai.evil.example`,
+`https://spelabs-ai.github.io.evil.example` or `null` are refused). Clients without an
 `Origin` (scripts, curl) are allowed, as with `server.py`. The `Host` header must be 127.0.0.1, localhost or [::1]
 (a DNS-rebinding page gets 421). The HTTP head is limited to 8 KiB (431), text messages to 64 KiB and binary
 messages to one hour of audio (close 1009), half-open HTTP connections time out after 10 s, and at most 16 are
@@ -209,7 +211,7 @@ macos-arm64 304 KB, macos-x86_64 355 KB, linux-x86_64 393 KB, linux-arm64 284 KB
 | `demo/` | the demo clip (AAC in .m4a, 113 KB) and `demo.json` (words + times, band levels) |
 | `serve.py` | dev server (stdlib): `/models/*.tstt` from `models/`, chunks + manifest on the fly, `--coi`, `--throttle-mbit` |
 | `tools/split_model.py` | splits a `.tstt` into ≤ 24 MiB chunks + a JSON manifest (sizes, SHA-256) for static hosting |
-| `install.sh` | the local app installer (`curl -fsSL https://spelabs-ai.github.io/tstt/install.sh \| sh`), see above |
+| `install.sh` | the local app installer (`curl -fsSL https://tstt.spelabs.ai/install.sh \| sh`), see above |
 
 The WASM variant is picked with `WebAssembly.validate`: relaxed SIMD where the browser supports it (Chrome, Firefox),
 else SIMD128 (Safari). A browser without WASM SIMD gets a plain error message.
@@ -311,7 +313,7 @@ automation" turned on in Safari's Developer settings, by the user), real phones,
 WebKit (the fake-microphone test is Chrome only; the other browsers got audio through the same worker from a test
 hook), and a public https origin.
 
-| | In browser | Local app (page on https://spelabs-ai.github.io, server on 127.0.0.1) |
+| | In browser | Local app (page on https://tstt.spelabs.ai or https://spelabs-ai.github.io, server on 127.0.0.1) |
 |---|---|---|
 | **Chrome / Edge** (desktop, Android) | Tested: desktop Chrome 158 (macOS) and 159 (Windows), both models, relaxed SIMD and SIMD128, threads through the service worker. | Research only. `ws://127.0.0.1` from an https page is exempt from mixed-content blocking. Since Chrome 147 a public page needs the user's **"local network / apps on this device" permission** (`loopback-network`) to open a WebSocket to 127.0.0.1, and Chrome shows a prompt. There is no server-side header or preflight for WebSockets; Private Network Access preflights are retired. If the prompt was denied, the page tells the user to re-allow it in site settings. Chrome only prompts from secure (https) pages. |
 | **Firefox** | Tested (Playwright's Firefox): both models, both variants, threads through the service worker. Slower than Chrome (Accurate 56× vs 90× with 4 threads). | Research only. Firefox treats 127.0.0.1 as potentially trustworthy, so `ws://127.0.0.1` from https is not mixed content. Not tested. |

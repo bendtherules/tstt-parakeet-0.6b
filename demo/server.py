@@ -47,8 +47,9 @@ from segmenter import SR, Segmenter, segment_offline  # noqa: E402
 STATIC = os.path.join(HERE, "static")
 WEB = os.path.join(tstt.ENGINE_DIR, "web")
 # the public web app, and its local dev server (web/serve.py, default port 8000)
-WEB_ORIGINS = ["https://spelabs-ai.github.io", "http://127.0.0.1:8000", "http://localhost:8000"]
-WEB_APP_URL = "https://spelabs-ai.github.io/tstt/"
+WEB_ORIGINS = ["https://tstt.spelabs.ai", "https://spelabs-ai.github.io",
+               "http://127.0.0.1:8000", "http://localhost:8000"]
+WEB_APP_URL = "https://tstt.spelabs.ai/"
 MODELS_DIR = os.path.join(tstt.ENGINE_DIR, "models")
 DEFAULT_MODEL = "ctc_small.q8.tstt"
 log = logging.getLogger("tstt-demo")

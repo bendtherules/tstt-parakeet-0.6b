@@ -40,7 +40,7 @@ import tstt  # noqa: E402
 from test_stream import build_audio, free_port, norm  # noqa: E402
 
 fails = []
-ONE_LINER = "curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh"
+ONE_LINER = "curl -fsSL https://tstt.spelabs.ai/install.sh | sh"
 
 
 def check(ok, msg):

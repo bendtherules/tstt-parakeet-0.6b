@@ -11,7 +11,7 @@ browser can decode through the same path. The model dropdown lists `models/*.tst
 Options: `PORT=9000 demo/run.sh`, `NO_BROWSER=1 demo/run.sh`, and server flags, e.g.
 `demo/run.sh --interval-ms 300 --silence-ms 800 --max-seg-s 25`.
 
-**For the web app:** the web app's "Local app" tab (https://spelabs-ai.github.io/tstt/) uses the native local app,
+**For the web app:** the web app's "Local app" tab (https://tstt.spelabs.ai/) uses the native local app,
 `tstt serve` (`cli/serve.c`): the same protocol and segmenter in C, in the `tstt` binary, no Python. Users install it
 with one line (see the README, "Local app"); from a clone, `make && build/tstt serve`, or `demo/run.sh --web`, which
 runs that. `server.py` still serves this demo page and still works for the web app too (`demo/server.py --web`);

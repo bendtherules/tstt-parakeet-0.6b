@@ -1,15 +1,16 @@
 #!/bin/sh
 # tstt local app installer (macOS and Linux). Installs into ~/.tstt, no sudo, then starts the local app.
 #
-#   curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh
-#   curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh -s -- --accurate     # also the Accurate model
+#   curl -fsSL https://tstt.spelabs.ai/install.sh | sh
+#   curl -fsSL https://tstt.spelabs.ai/install.sh | sh -s -- --accurate     # also the Accurate model
 #
 # Options (after `sh -s --`):
-#   --accurate     also install the Accurate model (117 MB; the local app then uses it)
-#   --tiny         only the Tiny model (14 MB), don't ask
-#   --no-start     install only; don't start the local app
-#   --port N       start it on port N instead of 8765 (open the web app with ?port=N)
-#   --dir DIR      install somewhere else than ~/.tstt
+#   --accurate         also install the Accurate model (117 MB; the local app then uses it)
+#   --tiny             only the Tiny model (14 MB), don't ask
+#   --no-start         install only; don't start the local app
+#   --port N           start it on port N instead of 8765 (open the web app with ?port=N)
+#   --allow-origin URL also accept WebSocket connections from this page origin (repeatable)
+#   --dir DIR          install somewhere else than ~/.tstt
 # Environment:
 #   TSTT_DOWNLOAD_BASE  where the release files are (default: the latest GitHub release of spelabs-ai/tstt), e.g. a
 #                       local mirror for testing: TSTT_DOWNLOAD_BASE=http://127.0.0.1:9000
@@ -28,6 +29,7 @@ home=${TSTT_HOME:-$HOME/.tstt}
 want=${TSTT_MODELS:-}
 start=1
 port=
+origins=
 [ -n "${TSTT_NO_START:-}" ] && start=
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -35,6 +37,8 @@ while [ $# -gt 0 ]; do
     --tiny) want=tiny ;;
     --no-start) start= ;;
     --port) [ $# -ge 2 ] || { echo "--port needs a value" >&2; exit 2; }; port=$2; shift ;;
+    --allow-origin) [ $# -ge 2 ] || { echo "--allow-origin needs a value" >&2; exit 2; }; origins="$origins
+$2"; shift ;;
     --dir) [ $# -ge 2 ] || { echo "--dir needs a value" >&2; exit 2; }; home=$2; shift ;;
     -h|--help) sed -n '2,23p' "$0" 2>/dev/null || echo "see https://github.com/$repo#local-app"; exit 0 ;;
     *) echo "tstt install: unknown option $1" >&2; exit 2 ;;
@@ -135,6 +139,13 @@ say "  uninstall:               rm -rf $home"
 say ""
 if [ -n "$start" ]; then
     say "Starting the local app. Keep this window open; Ctrl-C stops it."
-    if [ -n "$port" ]; then exec "$home/bin/tstt" serve --port "$port" </dev/null; fi
-    exec "$home/bin/tstt" serve </dev/null
+    set -- "$home/bin/tstt" serve
+    [ -n "$port" ] && set -- "$@" --port "$port"
+    if [ -n "$origins" ]; then
+        nl=$(printf '\n')
+        old_ifs=$IFS; IFS=$nl
+        for o in $origins; do [ -n "$o" ] && set -- "$@" --allow-origin "$o"; done
+        IFS=$old_ifs
+    fi
+    exec "$@" </dev/null
 fi

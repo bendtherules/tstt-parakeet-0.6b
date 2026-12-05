@@ -156,7 +156,7 @@ cc -O2 -std=c99 -Isrc example.c build/libtstt.a -lm -pthread -o example && ./exa
 
 ## Try it in your browser
 
-**https://spelabs-ai.github.io/tstt/** is a single page with two tabs. Tap the cube and talk.
+**https://tstt.spelabs.ai/** is a single page with two tabs. Tap the cube and talk.
 
 - **In browser:** the engine compiled to WebAssembly runs in the tab. Pick **Tiny** (14 MB, fastest) or **Accurate**
   (the 110M model, 117 MB, best); it downloads on your first tap and is cached for later visits. With 4 threads
@@ -177,18 +177,19 @@ The web app's **Local app** tab talks to `tstt serve`, a small server built into
 compiler, Python or sudo needed; on macOS or Linux:
 
 ```sh
-curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh                   # Tiny model (14 MB)
-curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh -s -- --accurate  # also the Accurate model (117 MB)
+curl -fsSL https://tstt.spelabs.ai/install.sh | sh                   # Tiny model (14 MB)
+curl -fsSL https://tstt.spelabs.ai/install.sh | sh -s -- --accurate  # also the Accurate model (117 MB)
 ```
 
 The script picks the binary for your OS and CPU (about 0.3–0.4 MB, static on Linux), downloads it and the model(s)
 from this repository's GitHub release, checks every file's SHA-256, installs into `~/.tstt`, and starts
-`tstt serve`. Then open https://spelabs-ai.github.io/tstt/ and pick **Local app**. Next time, run
+`tstt serve`. Then open https://tstt.spelabs.ai/ and pick **Local app**. Next time, run
 `~/.tstt/bin/tstt serve`. To uninstall: `rm -rf ~/.tstt`. On Windows, run it in WSL.
 
-From a clone, with a model in `models/`: `make && build/tstt serve`. Options: `tstt serve --help` (`--port`,
-`--model`, `--allow-origin`, `--threads`, ...). Details, security notes and numbers are in
-[docs/WEB.md](docs/WEB.md#the-local-app-tstt-serve).
+From a clone, with a model in `models/`: `make && build/tstt serve`. Hosting `web/` on your own domain? Pass
+`--allow-origin https://your-domain.example` to `tstt serve` (or `install.sh -s -- --allow-origin ...`). Options:
+`tstt serve --help` (`--port`, `--model`, `--allow-origin`, `--threads`, ...). Details, security notes and numbers are
+in [docs/WEB.md](docs/WEB.md#the-local-app-tstt-serve).
 
 > **Status:** the installer downloads from GitHub Releases. Until the first release with binaries is published
 > (`.github/workflows/release.yml` builds them), the one-liner has nothing to download: use the clone route.

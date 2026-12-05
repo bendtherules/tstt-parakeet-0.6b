@@ -5,7 +5,7 @@
 #   PORT=9000 demo/run.sh       # another port
 #   NO_BROWSER=1 demo/run.sh    # do not open a browser
 #   demo/run.sh --interval-ms 300 --silence-ms 800   # extra flags go to demo/server.py
-#   demo/run.sh --web           # local engine for the web app (https://spelabs-ai.github.io/tstt/, "Local app"):
+#   demo/run.sh --web           # local engine for the web app (https://tstt.spelabs.ai/, "Local app"):
 #                               # builds and runs the native `build/tstt serve` (no Python needed); extra flags
 #                               # (--allow-origin URL, --threads N, ...) go to it. Does not open the demo page.
 #                               # (The Python server still does this too: .venv/bin/python demo/server.py --web)
