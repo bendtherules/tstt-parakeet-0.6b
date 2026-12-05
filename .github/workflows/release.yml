@@ -1,0 +1,125 @@
+# Release assets for the local app installer (web/install.sh): binaries for macOS (arm64, x86_64) and Linux (x86_64,
+# arm64; static, musl), the two models converted from NVIDIA's checkpoints, MODELS-LICENSE.txt, install.sh and
+# SHA256SUMS, uploaded to the GitHub release. install.sh downloads them from
+# https://github.com/spelabs-ai/tstt/releases/latest/download/<asset>.
+#
+# Runs when a release is published (tag v*), or by hand (Actions -> release -> Run workflow) for an existing tag.
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "existing release tag to build and upload to (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  ZIG_VERSION: 0.17.1 # the version tools/release.sh was tested with
+
+jobs:
+  macos:
+    runs-on: macos-14 # Apple silicon; the x86_64 binary is cross-compiled with Apple clang
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Tests (kernels, serve protocol + fuzzing, ASan/UBSan)
+        run: make -j3 test
+      - name: Build
+        run: VERSION="$TAG" tools/release.sh macos-arm64 macos-x86_64
+      - name: Smoke test
+        run: |
+          dist/tstt-macos-arm64 --version
+          arch -x86_64 dist/tstt-macos-x86_64 --version || echo "(no Rosetta on this runner)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-macos
+          path: dist/tstt-macos-*
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Tests (gcc build, kernels, serve protocol + fuzzing, ASan/UBSan)
+        run: make -j4 test
+      - name: Build (zig cc, static musl)
+        run: VERSION="$TAG" tools/release.sh linux-x86_64 linux-arm64
+      - name: Smoke test
+        run: |
+          file dist/tstt-linux-*
+          dist/tstt-linux-x86_64 --version
+          docker run --rm --platform linux/arm64 -v "$PWD/dist:/d" alpine:3.20 /d/tstt-linux-arm64 --version \
+            || echo "(no arm64 emulation on this runner)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-linux
+          path: dist/tstt-linux-*
+          if-no-files-found: error
+
+  models:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Converter dependencies (CPU-only torch)
+        run: pip install numpy pyyaml torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - name: Convert NVIDIA's checkpoints (README, Quick start)
+        run: |
+          mkdir -p models/tiny models/accurate
+          curl -fL https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
+            | tar -x -C models/tiny
+          python tools/convert.py models/tiny models/tiny.q8.tstt --quant q8 --fold-ln
+          curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
+            | tar -x -C models/accurate
+          python tools/convert.py models/accurate models/accurate.q8.tstt --quant q8 --fold-ln --tdt
+          ls -la models/*.tstt
+      - name: Check the models load and transcribe
+        run: |
+          make -j4 build/tstt
+          python3 tests/wav_cases.py /tmp/wav >/dev/null
+          build/tstt -m models/tiny.q8.tstt /tmp/wav/float32_1s.wav
+          build/tstt -m models/accurate.q8.tstt /tmp/wav/float32_1s.wav
+      - uses: actions/upload-artifact@v4
+        with:
+          name: models
+          path: models/*.q8.tstt
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, linux, models]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package (MODELS-LICENSE.txt, install.sh, SHA256SUMS)
+        run: |
+          mkdir -p dist
+          cp artifacts/bin-macos/* artifacts/bin-linux/* dist/
+          VERSION="$TAG" MODELS_DIR=artifacts/models tools/release.sh package
+          ls -la dist
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>tstt · speech to text on your device</title>
+<meta name="description" content="Speech to text that runs on your device: in your browser (WebAssembly) or in a local app. Nothing is uploaded.">
+<meta name="theme-color" content="#050608">
+<!-- everything is same-origin: no fonts, scripts or analytics from anywhere else -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; worker-src 'self'; object-src 'none'; base-uri 'self'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='2' width='12' height='12' rx='2' fill='%23b7ff5a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<link rel="modulepreload" href="vendor/three.module.min.js">
+</head>
+<body class="booting">
+<header>
+  <a class="brand" href="https://github.com/spelabs-ai/tstt" aria-label="SPE Labs tstt on GitHub">
+    <img src="assets/spe-labs.png" alt="SPE Labs" width="88" height="18"><span>tstt</span>
+  </a>
+  <div class="seg" role="radiogroup" aria-label="Where the engine runs">
+    <button id="tab-browser" role="radio" aria-checked="true" data-mode="browser">In browser</button>
+    <button id="tab-local" role="radio" aria-checked="false" data-mode="local">Local app</button>
+  </div>
+</header>
+
+<main>
+  <div id="stage">
+    <canvas id="gl" aria-hidden="true"></canvas>
+    <div id="models" class="seg mini" role="radiogroup" aria-label="Model">
+      <button role="radio" aria-checked="true" data-model="tiny" title="Tiny model: 14 MB download, fastest">Tiny <small>14 MB · fastest</small></button>
+      <button role="radio" aria-checked="false" data-model="accurate" title="Accurate model: 117 MB download, best accuracy">Accurate <small>117 MB · best</small></button>
+    </div>
+    <button id="cube" aria-label="Start listening"></button>
+    <div id="setup" hidden>
+      <p class="setup-title">Start the local app on this computer</p>
+      <p class="setup-sub">macOS or Linux: paste this into a terminal. It installs tstt into <code>~/.tstt</code> (no sudo; a
+        0.4 MB program and a 14 MB model) and starts it. Windows: run it in <a href="https://learn.microsoft.com/windows/wsl/install">WSL</a>.</p>
+      <div class="cmd"><code id="cmd">curl -fsSL https://spelabs-ai.github.io/tstt/install.sh | sh</code><button id="copy-cmd" class="ghost">Copy</button></div>
+      <p class="setup-sub">Installed already? <code id="cmd-again">~/.tstt/bin/tstt serve</code><br>
+        From a clone of <a href="https://github.com/spelabs-ai/tstt#local-app">spelabs-ai/tstt</a> with a model in <code>models/</code>:
+        <code id="cmd-clone">make &amp;&amp; build/tstt serve</code><br><span id="waiting">Waiting for 127.0.0.1:8765…</span></p>
+      <p class="setup-sub" id="lna-note">If the browser asks to connect to devices on your network, allow it: that is how this page reaches the app on 127.0.0.1.</p>
+    </div>
+  </div>
+
+  <div id="text" aria-live="polite" aria-atomic="false"><div id="lines"></div></div>
+
+  <div id="row">
+    <span id="chip" title="Recorded output of the tstt engine (Accurate model) on a synthetic voice, replayed at the times the engine produced each word">demo · recorded engine output</span>
+    <button id="sound" class="icon" aria-pressed="false" aria-label="Play the demo sound">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="on" d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/><path class="off" d="M16 9l5 6M21 9l-5 6"/></svg>
+    </button>
+    <span id="hint" role="status">Tap the cube to talk</span>
+    <button id="copy" class="ghost" hidden>Copy</button>
+    <button id="cancel" class="ghost" hidden>Cancel</button>
+  </div>
+</main>
+
+<footer id="status"></footer>
+<noscript><p class="noscript">This page needs JavaScript (it runs the speech engine on your device).</p></noscript>
+<script type="module" src="app.js"></script>
+</body>
+</html>

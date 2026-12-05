@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tstt live demo</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>tstt live demo</h1>
+    <p class="sub">Local speech-to-text with the C engine. Audio never leaves this machine.</p>
+  </header>
+
+  <section class="controls">
+    <button id="rec" class="rec" disabled><span class="dot"></span><span id="rec-label">Record</span></button>
+    <div class="side">
+      <label>Model <select id="model" disabled></select></label>
+      <button id="clear">Clear</button>
+      <label class="upload">Transcribe a file…<input id="file" type="file" accept="audio/*,video/*"></label>
+    </div>
+  </section>
+
+  <div class="meter"><div id="level"></div></div>
+  <div id="msg" class="msg" role="status"></div>
+
+  <section id="transcript" class="transcript" aria-live="polite">
+    <span id="final"></span><span id="partial" class="partial"></span>
+    <span id="placeholder" class="placeholder">Press Record and start talking.</span>
+  </section>
+
+  <section class="stats">
+    <div><span>model</span><b id="s-model">–</b></div>
+    <div><span>last partial decode</span><b id="s-decode">–</b></div>
+    <div><span>audio→text lag</span><b id="s-lag">–</b></div>
+    <div><span>RTF</span><b id="s-rtf">–</b></div>
+    <div><span>segments</span><b id="s-segs">0</b></div>
+    <div><span>audio sent</span><b id="s-audio">0.0 s</b></div>
+  </section>
+  <p class="note">Pseudo-streaming: the engine's model is offline, so the current utterance is re-decoded every
+    ~<span id="c-interval">250</span> ms (grey). After <span id="c-silence">700</span> ms of silence, or
+    <span id="c-maxseg">20</span> s, it is finalized (black) and a new one starts.</p>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

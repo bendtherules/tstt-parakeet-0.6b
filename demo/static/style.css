@@ -1,0 +1,36 @@
+:root {
+  --bg: #f7f7f5; --fg: #111; --muted: #8a8a8a; --card: #fff; --line: #e3e3e0; --accent: #d93025; --ok: #1e8e3e;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #161616; --fg: #ececec; --muted: #8c8c8c; --card: #202020; --line: #333; --accent: #ff5f52; --ok: #5bb974; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 -apple-system, system-ui, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { margin: 0; font-size: 22px; }
+.sub { margin: 2px 0 20px; color: var(--muted); font-size: 14px; }
+.controls { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+.rec { display: inline-flex; align-items: center; gap: 12px; font-size: 22px; font-weight: 600; padding: 18px 34px;
+  border-radius: 999px; border: 2px solid var(--accent); background: var(--card); color: var(--accent); cursor: pointer; }
+.rec:disabled { opacity: .4; cursor: default; }
+.rec .dot { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); }
+.rec.on { background: var(--accent); color: #fff; }
+.rec.on .dot { background: #fff; border-radius: 3px; animation: pulse 1s infinite; }
+@keyframes pulse { 50% { opacity: .4; } }
+.side { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+select, .side button, .upload { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--card); color: var(--fg); cursor: pointer; }
+.upload input { display: none; }
+.meter { height: 6px; background: var(--line); border-radius: 3px; margin: 18px 0 6px; overflow: hidden; }
+#level { height: 100%; width: 0; background: var(--ok); transition: width 60ms linear; }
+.msg { min-height: 22px; font-size: 14px; color: var(--muted); }
+.msg.err { color: var(--accent); font-weight: 500; }
+.transcript { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px;
+  min-height: 220px; max-height: 55vh; overflow-y: auto; font-size: 20px; line-height: 1.6; }
+.partial { color: var(--muted); }
+.placeholder { color: var(--muted); font-style: italic; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-top: 14px; }
+.stats div { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+.stats span { display: block; font-size: 12px; color: var(--muted); }
+.stats b { font-variant-numeric: tabular-nums; font-weight: 600; overflow-wrap: anywhere; }
+.note { font-size: 13px; color: var(--muted); }

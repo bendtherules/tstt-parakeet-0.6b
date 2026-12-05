@@ -1,0 +1,22 @@
+# build outputs
+build/
+*.o
+wasm/*.wasm
+
+# local models, datasets and benchmark outputs (never committed)
+models/
+data/
+results/
+
+# Python
+.venv/
+__pycache__/
+
+# editors / OS
+.DS_Store
+
+# local copies of older builds for before/after runs
+base-bin/
+
+# release builds (tools/release.sh)
+dist/
