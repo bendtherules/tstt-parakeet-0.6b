@@ -85,8 +85,8 @@ uv venv -p 3.13 .venv && uv pip install -p .venv/bin/python numpy pyyaml torch
 # (without uv: python3 -m venv .venv && .venv/bin/pip install numpy pyyaml torch)
 
 mkdir -p models/tiny
-curl -L https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
-  | tar -x -C models/tiny
+curl -fL https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
+  -o models/tiny.nemo && tar -xf models/tiny.nemo -C models/tiny
 .venv/bin/python tools/convert.py models/tiny models/tiny.q8.tstt --quant q8 --fold-ln
 ```
 
@@ -94,8 +94,8 @@ For the more accurate model (437 MB download, 117 MB converted):
 
 ```sh
 mkdir -p models/accurate
-curl -L https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
-  | tar -x -C models/accurate
+curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
+  -o models/accurate.nemo && tar -xf models/accurate.nemo -C models/accurate
 .venv/bin/python tools/convert.py models/accurate models/accurate.q8.tstt --quant q8 --fold-ln --tdt
 ```
 

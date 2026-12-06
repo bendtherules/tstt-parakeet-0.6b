@@ -36,14 +36,14 @@ uv venv -p 3.13 .venv && uv pip install -p .venv/bin/python numpy pyyaml torch
 
 # Tiny
 mkdir -p models/tiny
-curl -L https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
-  | tar -x -C models/tiny
+curl -fL https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
+  -o models/tiny.nemo && tar -xf models/tiny.nemo -C models/tiny
 .venv/bin/python tools/convert.py models/tiny models/tiny.q8.tstt --quant q8 --fold-ln
 
 # Accurate (TDT head)
 mkdir -p models/accurate
-curl -L https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
-  | tar -x -C models/accurate
+curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
+  -o models/accurate.nemo && tar -xf models/accurate.nemo -C models/accurate
 .venv/bin/python tools/convert.py models/accurate models/accurate.q8.tstt --quant q8 --fold-ln --tdt
 # optional, x86 with AVX-VNNI: store the weight row sums so the model loads in ~1 ms instead of ~8 ms
 python3 tools/add_rowsums.py models/accurate.q8.tstt models/accurate.q8rs.tstt

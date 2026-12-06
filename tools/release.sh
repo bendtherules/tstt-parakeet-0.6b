@@ -87,7 +87,7 @@ build() { # target
 echo "tstt $version -> $out"
 for t in $targets; do build "$t"; done
 
-pick() { for f in "$@"; do [ -f "$models/$f" ] && { echo "$models/$f"; return; }; done; }
+pick() { for f in "$@"; do [ -f "$models/$f" ] && { echo "$models/$f"; return 0; }; done; return 0; }
 tiny=$(pick tiny.q8.tstt ctc_small.q8.tstt)
 acc=$(pick accurate.q8.tstt pk110t.q8.tstt)
 if [ -n "$tiny" ]; then cp "$tiny" "$out/tiny.q8.tstt"; else echo "warning: no Tiny model in $models" >&2; fi

@@ -24,7 +24,7 @@ env:
 
 jobs:
   macos:
-    runs-on: macos-14 # Apple silicon; the x86_64 binary is cross-compiled with Apple clang
+    runs-on: macos-15 # Apple silicon; the x86_64 binary is cross-compiled with Apple clang
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,10 +83,12 @@ jobs:
         run: |
           mkdir -p models/tiny models/accurate
           curl -fL https://huggingface.co/nvidia/stt_en_conformer_ctc_small/resolve/main/stt_en_conformer_ctc_small.nemo \
-            | tar -x -C models/tiny
+            -o models/tiny.nemo
+          tar -xf models/tiny.nemo -C models/tiny
           python tools/convert.py models/tiny models/tiny.q8.tstt --quant q8 --fold-ln
           curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parakeet-tdt_ctc-110m.nemo \
-            | tar -x -C models/accurate
+            -o models/accurate.nemo
+          tar -xf models/accurate.nemo -C models/accurate
           python tools/convert.py models/accurate models/accurate.q8.tstt --quant q8 --fold-ln --tdt
           ls -la models/*.tstt
       - name: Check the models load and transcribe
