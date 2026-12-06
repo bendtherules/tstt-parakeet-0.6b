@@ -191,9 +191,6 @@ From a clone, with a model in `models/`: `make && build/tstt serve`. Hosting `we
 `tstt serve --help` (`--port`, `--model`, `--allow-origin`, `--threads`, ...). Details, security notes and numbers are
 in [docs/WEB.md](docs/WEB.md#the-local-app-tstt-serve).
 
-> **Status:** the installer downloads from GitHub Releases. Until the first release with binaries is published
-> (`.github/workflows/release.yml` builds them), the one-liner has nothing to download: use the clone route.
-
 | Local app on | Status |
 |---|---|
 | macOS, Apple silicon | ✅ installer, browser tests (both models) on an M2 |
