@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct tstt_model tstt_model;
+typedef struct tstt_state tstt_state;
 
 /* Load-time options (bitmask for tstt_load_ex / tstt_load_from_memory_ex). The defaults (0) are the fastest
  * measured configuration; the flags exist for A/B measurement and for special targets. */
@@ -42,15 +43,35 @@ tstt_model *tstt_load_from_memory(const void *buf, size_t size);
 tstt_model *tstt_load_from_memory_ex(const void *buf, size_t size, int flags);
 void tstt_free(tstt_model *m);
 
-/* Maximum input length accepted by tstt_transcribe (1 hour). Attention is O(T^2) and there is no chunking yet,
- * so long recordings should be split by the caller (see README, "Long audio"). */
+/* Maximum input length accepted by tstt_transcribe (1 hour). Attention is O(T^2), so for long recordings prefer
+ * tstt_transcribe_chunked() which keeps memory and compute linear in audio length. */
 #define TSTT_MAX_SAMPLES (16000 * 3600)
 
 /* Transcribe 16 kHz mono float samples in [-1, 1]. Writes a NUL-terminated lowercase transcript.
  * Returns the transcript length (0 = nothing recognized, including audio too short to produce a frame), or -1 on
  * error: NULL model, n_samples < 0 or > TSTT_MAX_SAMPLES, NaN/Inf samples, or out of memory.
- * A model object is not thread-safe: use one per thread. */
+ * tstt_transcribe uses the model's default state (not thread-safe); for concurrent sessions on one shared immutable
+ * model (or a caller-provided static arena on embedded targets), use tstt_state below. */
 int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap);
+
+/* Long-audio chunked transcription: splits audio at low-energy pauses into windows of up to max_chunk_s seconds
+ * (default 20.0f if <= 0), transcribes windows concurrently across the model's thread pool on one shared immutable
+ * model, and joins transcripts in exact chronological order (deterministic across any thread count). */
+int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap);
+
+/* Per-session mutable state (work arena, quantization scratch, optional position cache, thread pool).
+ * An immutable tstt_model loaded once (e.g. from XIP flash or mmap) can be shared concurrently by multiple states. */
+tstt_state *tstt_state_new(const tstt_model *m);
+void tstt_state_free(tstt_state *st);
+/* Attach a caller-provided 64-byte-aligned arena buffer (never freed or reallocated by tstt; pass NULL to return to
+ * heap allocation). Returns 0 on success, -1 on bad arguments or alignment. */
+int tstt_state_set_arena(tstt_state *st, void *buf, size_t cap);
+/* Exact arena bytes needed by tstt_transcribe_state() for n_samples at the given thread count (0 if too short). */
+size_t tstt_state_arena_bytes(const tstt_model *m, int n_samples, int threads);
+int tstt_state_set_threads(tstt_state *st, int n);
+int tstt_state_get_threads(const tstt_state *st);
+void tstt_state_bytes(const tstt_state *st, size_t *arena, size_t *pos_cache, int *pos_cache_frames);
+int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples, char *out, size_t out_cap);
 
 /* Threads (default 1). n > 1 starts a pool of n-1 worker threads owned by the model; GEMMs are split along output
  * columns, attention along (head, query block), elementwise work along rows. Transcripts are bit-identical for any

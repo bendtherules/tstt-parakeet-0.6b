@@ -29,6 +29,7 @@
 #define UNROLL
 #endif
 
+#ifndef TSTT_NO_F32
 /* Summation order (all f32 GEMM paths, every tile shape): one vector accumulator per output, k ascending in steps of
  * 4 with FMA, then (l0 + l1) + (l2 + l3), then + bias. So an output does not depend on the tile it falls in, on M,
  * or on how the columns are split between threads: a frame gets the same result alone or inside a batch. */
@@ -131,6 +132,9 @@ static void gemm_f32(const mat_t *W, const float *bias, const float *X, int M, f
 #if defined(TSTT_X86_256) /* 2 x 8 row blocks (8 ymm accumulators), then 1 x 16 */
     for (; m + 2 <= M; m += 2) F32_ROWS8(2, 1);
     if (m < M) F32_ROWS8(1, 2);
+#elif defined(__wasm_simd128__) /* 15 allocatable XMM regs on x86-64 V8: 2x4 + 1x8 (spill-free and compact) */
+    for (; m + 2 <= M; m += 2) F32_ROWS(2, 4);
+    if (m < M) F32_ROWS(1, 8);
 #elif defined(__x86_64__) || defined(__i386__) /* 16 vector registers: 3x4 row blocks (12 accumulators), then 2x4 / 1x8 */
     for (; m + 3 <= M; m += 3) F32_ROWS(3, 4);
     if (M - m == 2) F32_ROWS(2, 4);
@@ -145,6 +149,10 @@ static void gemm_f32(const mat_t *W, const float *bias, const float *X, int M, f
     }
 #endif
 }
+#define GEMM_F32 gemm_f32
+#else
+#define GEMM_F32 NULL
+#endif
 
 /* ------------------------------------------------------------------ int8 GEMM */
 /* u8: store x + 128 as unsigned bytes (q ^ 0x80, for gemm_q8u) in the same pass. The row maximum is order-independent,
@@ -190,9 +198,10 @@ TSTT_AI void quantize_rows_x(const float *X, int M, int K, int8_t *xq, float *xs
                              _mm256_mul_ps(_mm256_loadu_ps(x + k + 16), iv), _mm256_mul_ps(_mm256_loadu_ps(x + k + 24), iv), xm);
         }
 #endif
+        const vf vinv = vf_set1(inv);
         for (; k + 16 <= K; k += 16) {
-            vf_qstore16(q + k, vf_mul_s(vf_load(x + k), inv), vf_mul_s(vf_load(x + k + 4), inv),
-                        vf_mul_s(vf_load(x + k + 8), inv), vf_mul_s(vf_load(x + k + 12), inv));
+            vf_qstore16(q + k, vf_mul(vf_load(x + k), vinv), vf_mul(vf_load(x + k + 4), vinv),
+                        vf_mul(vf_load(x + k + 8), vinv), vf_mul(vf_load(x + k + 12), vinv));
             if (u8)
                 for (int i = 0; i < 16; i++) ((uint8_t *)q)[k + i] ^= 0x80;
         }
@@ -250,18 +259,10 @@ TSTT_AI void tile_q8(const int8_t *x, int K, const int8_t *w, const float *ws, c
 #endif
 
 #if defined(__AVX2__) && !defined(TSTT_SCALAR_PATH)
-/* x86 int8 tile on 256-bit registers without widening in the inner loop ("sign trick"): for activations a and
- * weights b, sum a*b = sum |a| * (b * sign(a)), and |a| <= 127 fits the unsigned operand of vpmaddubsw / vpdpbusd.
- * Pair sums are at most 2 * 127 * 127 = 32258, so vpmaddubsw never saturates: the integer result is exact and equal
- * to every other table's (precondition: no operand is -128; the quantizers and tools/convert.py clamp to +-127).
- *   AVX2:      vpsignb + vpmaddubsw + vpmaddwd(ones) + vpaddd  per 32 MACs
- *   AVX-VNNI:  vpsignb + vpdpbusd                              per 32 MACs (table "avx2+vnni", -mavxvnni)
+/* x86 AVX2 int8 tile on 256-bit registers without widening in the inner loop ("sign trick"):
+ *   AVX2: vpsignb + vpmaddubsw + vpmaddwd(ones) + vpaddd per 32 MACs (AVX-VNNI lives in kernels_x86_vnni.c).
  * 16 ymm registers: tiles are 2x4 (8 accumulators) and 1x8. K % 32 == 16 tails load 16 bytes into a zeroed ymm. */
-#if defined(__AVXVNNI__)
-#define X86_DOT(c, ua, sb) _mm256_dpbusd_avx_epi32((c), (ua), (sb))
-#else
 #define X86_DOT(c, ua, sb) _mm256_add_epi32((c), _mm256_madd_epi16(_mm256_maddubs_epi16((ua), (sb)), _mm256_set1_epi16(1)))
-#endif
 TSTT_AI __m128i x86_hsum4(__m256i a, __m256i b, __m256i c, __m256i d) { /* lane j = total of j-th argument */
     const __m256i t = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
     return _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
@@ -299,6 +300,11 @@ TSTT_AI void tile_q8(const int8_t *x, int K, const int8_t *w, const float *ws, c
 #define Q8_TILING() /* 2x4 row pairs, 1x8 for an odd last row */                                                   \
     for (; m + 2 <= M; m += 2) Q8_ROWS(2, 4);                                                                          \
     if (m < M) Q8_ROWS(1, 8)
+#elif defined(__wasm_simd128__) && !defined(TSTT_SCALAR_PATH)
+/* 15 allocatable XMM regs on x86-64 V8: 2x4 (14 live regs) + 1x8, spill-free on both x86-64 and ARM64 */
+#define Q8_TILING()                                                                                                    \
+    for (; m + 2 <= M; m += 2) Q8_ROWS(2, 4);                                                                          \
+    if (m < M) Q8_ROWS(1, 8)
 #else
 #define Q8_TILING() /* 4x4 row blocks; 3x8 / 2x8 / 1x16 for the leftover (streaming) rows */                       \
     for (; m + 4 <= M; m += 4) Q8_ROWS(4, 4);                                                                          \
@@ -317,219 +323,41 @@ TSTT_AI void tile_q8(const int8_t *x, int K, const int8_t *w, const float *ws, c
         int n = n0;                                                                                                    \
         for (; n + (NR) <= n1; n += (NR))                                                                              \
             tile_q8(x, K, W->q + (size_t)n * K, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, MR, NR);         \
-        for (; n + 4 <= n1; n += 4)                                                                                    \
-            tile_q8(x, K, W->q + (size_t)n * K, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, MR, 4);          \
+        if ((NR) > 4)                                                                                                  \
+            for (; n + 4 <= n1; n += 4)                                                                                \
+                tile_q8(x, K, W->q + (size_t)n * K, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, MR, 4);      \
         for (; n < n1; n++)                                                                                            \
             for (int i = 0; i < (MR); i++)                                                                             \
                 y[(size_t)i * N + n] = TSTT_FMAF(dot_q(x + (size_t)i * K, W->q + (size_t)n * K, W->s + n, K, K),      \
                                                  xs[m + i], bias ? bias[n] : 0.f);                                     \
     } while (0)
 
-#if defined(__AVXVNNI__) && !defined(TSTT_SCALAR_PATH)
-/* AVX-VNNI with unsigned activations ("offset trick"): vpdpbusd multiplies unsigned bytes by signed bytes, so the
- * activation goes in as u = x + 128 (0..254; the quantizer never makes -128) and the weight as stored. Then
- *   sum_k x w = sum_k u w - 128 * wsum[n],   wsum[n] = sum_k w[n][k] (computed once at load, mat_t.wsum).
- * One instruction per 32 MACs (the sign trick needs vpsignb + vpdpbusd, and vpabsb per row), weights still read
- * in place from the mapped file. vpdpbusd does not saturate and the identity holds modulo 2^32, so the integer
- * result is exact and equal to every other table's; the float epilogue is gemm_q8's.
- * Tiles: MR x NR accumulators (one per output, 8 int32 lanes of partial sums, reduced at the end) in 16 ymm
- * registers: 3x4 row blocks (12 accumulators: vpdpbusd has latency 5 and 2 per cycle, so 10+ are needed), 2x4 and
- * 1x8 for the 1-2 leftover rows (streaming and decoding calls are mostly M = 1). NR is a multiple of 4 (epilogue). */
-#ifndef Q8U_MR
-#define Q8U_MR 3
-#endif
-#ifndef Q8U_NR
-#define Q8U_NR 4
-#endif
-#ifndef Q8U_NR2
-#define Q8U_NR2 4
-#endif
-#ifndef Q8U_NR1
-#define Q8U_NR1 8
-#endif
-#if Q8U_NR % 4 || Q8U_NR2 % 4 || Q8U_NR1 % 4 || Q8U_MR * Q8U_NR > 16 || Q8U_MR > 4
-#error "gemm_q8u tiles: NR a multiple of 4 (4-column epilogue), at most 16 accumulators, MR <= 4"
-#endif
-TSTT_AI void q8u_step(__m256i *c, const uint8_t *x, int K, const int8_t *w, int k, int full, const int MR, const int NR) {
-    __m256i a[4];
-    UNROLL
-    for (int i = 0; i < MR; i++)
-        a[i] = full ? _mm256_loadu_si256((const __m256i *)(x + (size_t)i * K + k))
-                    : _mm256_zextsi128_si256(_mm_loadu_si128((const __m128i *)(x + (size_t)i * K + k)));
-    UNROLL
-    for (int j = 0; j < NR; j++) {
-        const __m256i b = full ? _mm256_loadu_si256((const __m256i *)(w + (size_t)j * K + k))
-                               : _mm256_zextsi128_si256(_mm_loadu_si128((const __m128i *)(w + (size_t)j * K + k)));
-        UNROLL
-        for (int i = 0; i < MR; i++) c[i * NR + j] = _mm256_dpbusd_avx_epi32(c[i * NR + j], a[i], b);
-    }
-}
-TSTT_AI void tile_q8u(const uint8_t *x, int K, const int8_t *w, const int32_t *wsum, const float *ws, const float *xs,
-                      const float *bias, float *y, int ldy, const int MR, const int NR) {
-    __m256i c[16];
-    UNROLL
-    for (int i = 0; i < MR * NR; i++) c[i] = _mm256_setzero_si256();
-    int k = 0;
-    for (; k + 32 <= K; k += 32) q8u_step(c, x, K, w, k, 1, MR, NR);
-    if (k < K) q8u_step(c, x, K, w, k, 0, MR, NR); /* K % 32 == 16: zero-extended (0 * w and u * 0 add nothing) */
-    UNROLL
-    for (int j = 0; j < NR; j += 4) {
-        const vf wsv = vf_load(ws + j), bv = bias ? vf_load(bias + j) : vf_zero();
-        const __m128i off = _mm_slli_epi32(_mm_loadu_si128((const __m128i *)(wsum + j)), 7);
-        UNROLL
-        for (int i = 0; i < MR; i++) {
-            const __m128i s = _mm_sub_epi32(x86_hsum4(c[i * NR + j], c[i * NR + j + 1], c[i * NR + j + 2], c[i * NR + j + 3]), off);
-            vf_store(y + (size_t)i * ldy + j, vf_fma_s(bv, vf_mul(vi_to_vf(s), wsv), xs[i]));
-        }
-    }
-}
-/* The 3x4 main tile written out with named accumulators: GCC 13 keeps the generic tile's 12-entry array partly on
- * the stack (a store and reload per accumulator per k-step), which caps it at the old kernel's speed. */
-#define Q8U_LD32(p) _mm256_loadu_si256((const __m256i *)(p))
-#define Q8U_LD16(p) _mm256_zextsi128_si256(_mm_loadu_si128((const __m128i *)(p)))
-#define Q8U_STEP34(LD, k)                                                                                            \
-    do {                                                                                                               \
-        const __m256i a0 = LD(x0 + (k)), a1 = LD(x1 + (k)), a2 = LD(x2 + (k));                                       \
-        __m256i b = LD(w0 + (k));                                                                                      \
-        c00 = _mm256_dpbusd_avx_epi32(c00, a0, b); c10 = _mm256_dpbusd_avx_epi32(c10, a1, b);                         \
-        c20 = _mm256_dpbusd_avx_epi32(c20, a2, b);                                                                     \
-        b = LD(w1 + (k));                                                                                              \
-        c01 = _mm256_dpbusd_avx_epi32(c01, a0, b); c11 = _mm256_dpbusd_avx_epi32(c11, a1, b);                         \
-        c21 = _mm256_dpbusd_avx_epi32(c21, a2, b);                                                                     \
-        b = LD(w2 + (k));                                                                                              \
-        c02 = _mm256_dpbusd_avx_epi32(c02, a0, b); c12 = _mm256_dpbusd_avx_epi32(c12, a1, b);                         \
-        c22 = _mm256_dpbusd_avx_epi32(c22, a2, b);                                                                     \
-        b = LD(w3 + (k));                                                                                              \
-        c03 = _mm256_dpbusd_avx_epi32(c03, a0, b); c13 = _mm256_dpbusd_avx_epi32(c13, a1, b);                         \
-        c23 = _mm256_dpbusd_avx_epi32(c23, a2, b);                                                                     \
-    } while (0)
-static void tile_q8u_3x4(const uint8_t *x, int K, const int8_t *w, const int32_t *wsum, const float *ws, const float *xs,
-                         const float *bias, float *y, int ldy) {
-    const uint8_t *x0 = x, *x1 = x + K, *x2 = x1 + K;
-    const int8_t *w0 = w, *w1 = w + K, *w2 = w1 + K, *w3 = w2 + K;
-    __m256i c00 = _mm256_setzero_si256(), c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00;
-    __m256i c20 = c00, c21 = c00, c22 = c00, c23 = c00;
-    int k = 0;
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(TSTT_NO_ASM)
-    /* The k loop in asm: 12 accumulators + 3 activation rows + 1 weight row are all 16 ymm registers, which GCC 13's
-     * allocator does not manage without spilling to the stack every step (the intrinsic loop below is the reference
-     * and the fallback). Accumulators ymm0-11 (c[i][j] = ymm(3j + i)), x rows ymm12-14, weight row ymm15; zeroed here,
-     * stored to acc[] at the end. A K % 32 == 16 tail uses 16-byte loads (a VEX load into xmm zeroes the upper half).
-     * AT&T operand order: vpdpbusd s8 (weight), u8 (activation), accumulator; {vex} selects the AVX-VNNI encoding. */
-    __m256i acc[12];
-    {
-        const long K32 = (long)(K & ~31);
-        long kk = 0;
-#define Q8U_ASM_STEP(LD, R)                                                                                          \
-    LD " (%[x0],%[k]), %%" R "12\n\t" LD " (%[x1],%[k]), %%" R "13\n\t" LD " (%[x2],%[k]), %%" R "14\n\t"             \
-    LD " (%[w0],%[k]), %%" R "15\n\t"                                                                                  \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm12, %%ymm0\n\t%{vex%} vpdpbusd %%ymm15, %%ymm13, %%ymm1\n\t"                       \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm14, %%ymm2\n\t"                                                                    \
-    LD " (%[w1],%[k]), %%" R "15\n\t"                                                                                  \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm12, %%ymm3\n\t%{vex%} vpdpbusd %%ymm15, %%ymm13, %%ymm4\n\t"                       \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm14, %%ymm5\n\t"                                                                    \
-    LD " (%[w2],%[k]), %%" R "15\n\t"                                                                                  \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm12, %%ymm6\n\t%{vex%} vpdpbusd %%ymm15, %%ymm13, %%ymm7\n\t"                       \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm14, %%ymm8\n\t"                                                                    \
-    LD " (%[w3],%[k]), %%" R "15\n\t"                                                                                  \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm12, %%ymm9\n\t%{vex%} vpdpbusd %%ymm15, %%ymm13, %%ymm10\n\t"                      \
-    "%{vex%} vpdpbusd %%ymm15, %%ymm14, %%ymm11\n\t"
-        __asm__ volatile(
-            "vpxor %%xmm0, %%xmm0, %%xmm0\n\tvpxor %%xmm1, %%xmm1, %%xmm1\n\tvpxor %%xmm2, %%xmm2, %%xmm2\n\t"
-            "vpxor %%xmm3, %%xmm3, %%xmm3\n\tvpxor %%xmm4, %%xmm4, %%xmm4\n\tvpxor %%xmm5, %%xmm5, %%xmm5\n\t"
-            "vpxor %%xmm6, %%xmm6, %%xmm6\n\tvpxor %%xmm7, %%xmm7, %%xmm7\n\tvpxor %%xmm8, %%xmm8, %%xmm8\n\t"
-            "vpxor %%xmm9, %%xmm9, %%xmm9\n\tvpxor %%xmm10, %%xmm10, %%xmm10\n\tvpxor %%xmm11, %%xmm11, %%xmm11\n\t"
-            "cmp %[kend], %[k]\n\t"
-            "jae 2f\n\t"
-            "1:\n\t"
-            Q8U_ASM_STEP("vmovdqu", "ymm")
-            "add $32, %[k]\n\t"
-            "cmp %[kend], %[k]\n\t"
-            "jb 1b\n\t"
-            "2:\n\t"
-            "cmp %[K], %[k]\n\t"
-            "jae 3f\n\t"
-            Q8U_ASM_STEP("vmovdqu", "xmm")
-            "3:\n\t"
-            "vmovdqu %%ymm0, 0(%[acc])\n\tvmovdqu %%ymm1, 32(%[acc])\n\tvmovdqu %%ymm2, 64(%[acc])\n\t"
-            "vmovdqu %%ymm3, 96(%[acc])\n\tvmovdqu %%ymm4, 128(%[acc])\n\tvmovdqu %%ymm5, 160(%[acc])\n\t"
-            "vmovdqu %%ymm6, 192(%[acc])\n\tvmovdqu %%ymm7, 224(%[acc])\n\tvmovdqu %%ymm8, 256(%[acc])\n\t"
-            "vmovdqu %%ymm9, 288(%[acc])\n\tvmovdqu %%ymm10, 320(%[acc])\n\tvmovdqu %%ymm11, 352(%[acc])\n\t"
-            : [k] "+r"(kk)
-            : [x0] "r"(x0), [x1] "r"(x1), [x2] "r"(x2), [w0] "r"(w0), [w1] "r"(w1), [w2] "r"(w2), [w3] "r"(w3),
-              [kend] "r"(K32), [K] "r"((long)K), [acc] "r"(acc)
-            : "cc", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
-              "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
-#undef Q8U_ASM_STEP
-    }
-    c00 = acc[0], c10 = acc[1], c20 = acc[2], c01 = acc[3], c11 = acc[4], c21 = acc[5];
-    c02 = acc[6], c12 = acc[7], c22 = acc[8], c03 = acc[9], c13 = acc[10], c23 = acc[11];
-    k = K;
-#else
-    for (; k + 32 <= K; k += 32) Q8U_STEP34(Q8U_LD32, k);
-#endif
-    if (k < K) Q8U_STEP34(Q8U_LD16, k);
-    const vf wsv = vf_load(ws), bv = bias ? vf_load(bias) : vf_zero();
-    const __m128i off = _mm_slli_epi32(_mm_loadu_si128((const __m128i *)wsum), 7);
-    vf_store(y, vf_fma_s(bv, vf_mul(vi_to_vf(_mm_sub_epi32(x86_hsum4(c00, c01, c02, c03), off)), wsv), xs[0]));
-    vf_store(y + ldy, vf_fma_s(bv, vf_mul(vi_to_vf(_mm_sub_epi32(x86_hsum4(c10, c11, c12, c13), off)), wsv), xs[1]));
-    vf_store(y + 2 * (size_t)ldy, vf_fma_s(bv, vf_mul(vi_to_vf(_mm_sub_epi32(x86_hsum4(c20, c21, c22, c23), off)), wsv), xs[2]));
-}
-static int32_t dot_q8u(const uint8_t *x, const int8_t *w, int K) {
-    __m256i c = _mm256_setzero_si256();
-    int k = 0;
-    for (; k + 32 <= K; k += 32) q8u_step(&c, x, K, w, k, 1, 1, 1);
-    if (k < K) q8u_step(&c, x, K, w, k, 0, 1, 1);
-    const __m128i h = _mm_add_epi32(_mm256_castsi256_si128(c), _mm256_extracti128_si256(c, 1));
-    return vi_sum(h);
-}
-#define Q8U_ROWS(MR, NR)                                                                                             \
-    do {                                                                                                               \
-        const uint8_t *x = X + (size_t)m * K;                                                                          \
-        float *y = Y + (size_t)m * N;                                                                                  \
-        int n = n0;                                                                                                    \
-        if ((MR) == 3 && (NR) == 4)                                                                                    \
-            for (; n + 4 <= n1; n += 4)                                                                                \
-                tile_q8u_3x4(x, K, W->q + (size_t)n * K, W->wsum + n, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N); \
-        for (; n + (NR) <= n1; n += (NR))                                                                              \
-            tile_q8u(x, K, W->q + (size_t)n * K, W->wsum + n, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, MR, NR); \
-        for (; n + 4 <= n1; n += 4)                                                                                    \
-            tile_q8u(x, K, W->q + (size_t)n * K, W->wsum + n, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, MR, 4); \
-        for (; n < n1; n++)                                                                                            \
-            for (int i = 0; i < (MR); i++) {                                                                           \
-                const int32_t s = dot_q8u(x + (size_t)i * K, W->q + (size_t)n * K, K) - 128 * W->wsum[n];             \
-                y[(size_t)i * N + n] = TSTT_FMAF((float)s * W->s[n], xs[m + i], bias ? bias[n] : 0.f);                \
-            }                                                                                                          \
-    } while (0)
-/* N-outer cache blocking: with several row strips, the columns go in panels of Q8U_NB, so a panel's
- * weights (Q8U_NB x K bytes, 32 KiB at K = 512) stay in L1 across all the strips instead of streaming from L2 once
- * per 3-row strip. 84x2048x512 on an AVX-VNNI core: 247 -> 317 GMAC/s, about what a packed outer-product
- * weight layout reached, with no change to the file format. The integer sums are exact, so any panel
- * order gives the same output. */
-#define Q8U_NB 64
-static void gemm_q8u(const mat_t *W, const float *bias, const uint8_t *X, const float *xs, int M, float *Y, int n0, int n1) {
+#if defined(__wasm_simd128__) && !defined(TSTT_SCALAR_PATH)
+/* L1D-safe N-outer blocking (<=24 KiB weight panel fits 32 KiB Zen, 48 KiB Intel, and 128 KiB Apple M-series L1D)
+ * over the spill-free 2x4 + 1x8 tiles. */
+static __attribute__((noinline)) void gemm_q8_pc(const mat_t *W, const float *bias, const int8_t *X, const float *xs,
+                                                 int M, float *Y, int n0, int n1) {
     const int N = W->N, K = W->K;
-    if (M >= 2 * Q8U_MR && n1 - n0 > Q8U_NB) {
-        for (int p = n0; p < n1; p += Q8U_NB) gemm_q8u(W, bias, X, xs, M, Y, p, p + Q8U_NB < n1 ? p + Q8U_NB : n1);
+    int nb = (24576 / K) & ~15;
+    if (nb < 16) nb = 16;
+    if (nb > 64) nb = 64;
+    if (M >= 4 && n1 - n0 > nb) {
+        for (int p = n0; p < n1; p += nb) gemm_q8_pc(W, bias, X, xs, M, Y, p, p + nb < n1 ? p + nb : n1);
         return;
     }
     int m = 0;
-    for (; m + Q8U_MR <= M; m += Q8U_MR) Q8U_ROWS(Q8U_MR, Q8U_NR);
-    for (; m + 2 <= M; m += 2) Q8U_ROWS(2, Q8U_NR2);
-    if (m < M) Q8U_ROWS(1, Q8U_NR1);
+    Q8_TILING();
 }
-#define GEMM_Q8U gemm_q8u
 #else
-#define GEMM_Q8U NULL
-#endif
-
 /* Per-channel int8 (G == K). The integer sums are exact, so the tiling (which differs by ISA) never changes results. */
 static void gemm_q8_pc(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1) {
     const int N = W->N, K = W->K;
     int m = 0;
     Q8_TILING();
 }
+#endif
 
+#ifndef TSTT_NO_Q4_GROUPED
 /* Grouped int8 (G < K, e.g. unpacked 4-bit kept grouped; only with --q4-grouped): 4x4 tile; int32 per group folded
  * into f32 accumulators. Leftover rows use dot_q, which folds the groups in a different order (not tuned). */
 static void gemm_q8_grouped(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1) {
@@ -578,10 +406,18 @@ static void gemm_q8_grouped(const mat_t *W, const float *bias, const int8_t *X, 
             Y[(size_t)m * N + n] =
                 dot_q(X + (size_t)m * K, W->q + (size_t)n * K, W->s + (size_t)n * NG, K, G) * xs[m] + (bias ? bias[n] : 0.f);
 }
+#if defined(TSTT_EMIT_X86_VNNI_TABLE)
+void tstt_gemm_q8_grouped_avx2(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1) {
+    gemm_q8_grouped(W, bias, X, xs, M, Y, n0, n1);
+}
+#endif
+#endif
 
 static void gemm_q8(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1) {
-    if (W->G == W->K) gemm_q8_pc(W, bias, X, xs, M, Y, n0, n1);
-    else gemm_q8_grouped(W, bias, X, xs, M, Y, n0, n1);
+#ifndef TSTT_NO_Q4_GROUPED
+    if (W->G != W->K) { gemm_q8_grouped(W, bias, X, xs, M, Y, n0, n1); return; }
+#endif
+    gemm_q8_pc(W, bias, X, xs, M, Y, n0, n1);
 }
 
 /* ------------------------------------------------------------------ elementwise */
@@ -946,12 +782,18 @@ static void add(float *x, const float *y, int n) {
     for (; i < n; i += 4) vf_store(x + i, vf_add(vf_load(x + i), vf_load(y + i)));
 }
 
+#ifndef TSTT_NO_TDT
 /* ------------------------------------------------------------------ TDT prediction network */
 /* LSTM cell from the gate pre-activations (PyTorch order i, f, g, o): c = sig(f) c + sig(i) tanh(g), h = sig(o) tanh(c),
  * with sig(x) = 1 / (1 + exp(-x)) and tanh(x) = 2 / (1 + exp(-2x)) - 1 on the table's exp (tstt_fexp / vf_exp, ~1e-7
  * relative error). Not bit-identical to libm expf / tanhf (the default path in model.c). */
 static inline float lstm_sig(float x) { return 1.f / (1.f + tstt_fexp(-x)); }
 static inline float lstm_tanh(float x) { return 2.f / (1.f + tstt_fexp(-2.f * x)) - 1.f; }
+#if defined(__wasm__) && !defined(TSTT_SCALAR_PATH)
+static __attribute__((noinline)) vf lstm_exp4(vf x) { return vf_exp(x); }
+#else
+#define lstm_exp4(x) vf_exp(x)
+#endif
 static void lstm_cell(const float *g, float *c, float *h, int H) {
     int j = 0;
 #ifdef TSTT_X86_256
@@ -972,8 +814,8 @@ static void lstm_cell(const float *g, float *c, float *h, int H) {
 #endif
     {
         const vf one = vf_set1(1.f), two = vf_set1(2.f), zero = vf_zero();
-#define SIG4(x) vf_div(one, vf_add(one, vf_exp(vf_sub(zero, (x)))))
-#define TANH4(x) vf_sub(vf_div(two, vf_add(one, vf_exp(vf_mul_s((x), -2.f)))), one)
+#define SIG4(x) vf_div(one, vf_add(one, lstm_exp4(vf_sub(zero, (x)))))
+#define TANH4(x) vf_sub(vf_div(two, vf_add(one, lstm_exp4(vf_mul_s((x), -2.f)))), one)
         for (; j + 4 <= H; j += 4) {
             const vf ig = SIG4(vf_load(g + j)), fg = SIG4(vf_load(g + H + j));
             const vf gg = TANH4(vf_load(g + 2 * H + j)), og = SIG4(vf_load(g + 3 * H + j));
@@ -991,6 +833,10 @@ static void lstm_cell(const float *g, float *c, float *h, int H) {
         h[j] = og * lstm_tanh(c[j]);
     }
 }
+#define LSTM_CELL lstm_cell
+#else
+#define LSTM_CELL NULL
+#endif
 
 /* ------------------------------------------------------------------ int4 -> int8 (load time) */
 /* Per group the 16 possible results round((q * s) * inv) are tabulated and every weight is a table lookup, which equals
@@ -1102,101 +948,35 @@ static float q4_row(const uint8_t *pr, const float *sg, int K, int G, int8_t *qr
 }
 #endif
 
-/* ------------------------------------------------------------------ f16 GEMM (ARMv8.2 FP16 vector arithmetic) */
-#ifdef TSTT_USE_FP16
-/* Summation order (every tile shape): per output, 8 f16 lanes accumulate x*w for k ascending in steps of 8 (f16 FMA),
- * restarting every F16_KB values of k; after each block the lanes are added into 4 f32 lanes (low half, then high
- * half); at the end (l0 + l1) + (l2 + l3), then + bias. f16 accumulation over at most F16_KB / 8 = 16 products per
- * lane bounds the rounding error (relative RMS ~6e-4 on random data, measured), and the f32 lanes carry the rest. */
-#define F16_KB 128
-typedef float16x8_t vh;
-
-static float dot_f16(const __fp16 *a, const __fp16 *b, int K) {
-    float32x4_t s = vdupq_n_f32(0.f);
-    for (int k0 = 0; k0 < K; k0 += F16_KB) {
-        const int k1 = k0 + F16_KB < K ? k0 + F16_KB : K;
-        vh c = vdupq_n_f16(0);
-        for (int k = k0; k < k1; k += 8) c = vfmaq_f16(c, vld1q_f16(a + k), vld1q_f16(b + k));
-        s = vaddq_f32(vaddq_f32(s, vcvt_f32_f16(vget_low_f16(c))), vcvt_high_f32_f16(c));
-    }
-    return vaddvq_f32(s);
-}
-
-TSTT_AI void tile_f16(const __fp16 *x, int K, const __fp16 *w, const float *bias, float *y, int ldy, const int MR,
-                      const int NR) {
-    float32x4_t s[24];
-    UNROLL
-    for (int i = 0; i < MR * NR; i++) s[i] = vdupq_n_f32(0.f);
-    for (int k0 = 0; k0 < K; k0 += F16_KB) {
-        const int k1 = k0 + F16_KB < K ? k0 + F16_KB : K;
-        vh c[24];
-        UNROLL
-        for (int i = 0; i < MR * NR; i++) c[i] = vdupq_n_f16(0);
-        for (int k = k0; k < k1; k += 8) {
-            vh a[4];
-            UNROLL
-            for (int i = 0; i < MR; i++) a[i] = vld1q_f16(x + (size_t)i * K + k);
-            UNROLL
-            for (int j = 0; j < NR; j++) {
-                const vh b = vld1q_f16(w + (size_t)j * K + k);
-                UNROLL
-                for (int i = 0; i < MR; i++) c[i * NR + j] = vfmaq_f16(c[i * NR + j], a[i], b);
-            }
-        }
-        UNROLL
-        for (int i = 0; i < MR * NR; i++) s[i] = vaddq_f32(vaddq_f32(s[i], vcvt_f32_f16(vget_low_f16(c[i]))), vcvt_high_f32_f16(c[i]));
-    }
-    UNROLL
-    for (int i = 0; i < MR; i++)
-        UNROLL
-        for (int j = 0; j < NR; j += 4) { /* pairwise: ((l0 + l1) + (l2 + l3)) per output, 4 outputs at once */
-            const float32x4_t *c = s + i * NR + j;
-            float32x4_t r = vpaddq_f32(vpaddq_f32(c[0], c[1]), vpaddq_f32(c[2], c[3]));
-            if (bias) r = vaddq_f32(r, vld1q_f32(bias + j));
-            vst1q_f32(y + (size_t)i * ldy + j, r);
-        }
-}
-
-#define F16_ROWS(MR, NR)                                                                                             \
-    do {                                                                                                               \
-        const __fp16 *x = X + (size_t)m * K;                                                                           \
-        float *y = Y + (size_t)m * N;                                                                                  \
-        int n = n0;                                                                                                    \
-        for (; n + (NR) <= n1; n += (NR)) tile_f16(x, K, Wh + (size_t)n * K, bias ? bias + n : NULL, y + n, N, MR, NR);  \
-        for (; n + 4 <= n1; n += 4) tile_f16(x, K, Wh + (size_t)n * K, bias ? bias + n : NULL, y + n, N, MR, 4);     \
-        for (; n < n1; n++)                                                                                            \
-            for (int i = 0; i < (MR); i++)                                                                             \
-                y[(size_t)i * N + n] = dot_f16(x + (size_t)i * K, Wh + (size_t)n * K, K) + (bias ? bias[n] : 0.f);   \
-    } while (0)
-
-/* Y[:, n0:n1] = X W[n0:n1]^T + bias with f16 W and X: 4x4 row blocks, then 3x8 / 2x8 / 1x16 (as gemm_f32) */
-static void gemm_f16(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1) {
-    const int N = W->N, K = W->K;
-    const __fp16 *X = (const __fp16 *)Xh, *Wh = (const __fp16 *)W->h;
-    int m = 0;
-    for (; m + 4 <= M; m += 4) F16_ROWS(4, 4);
-    switch (M - m) {
-    case 3: F16_ROWS(3, 8); break;
-    case 2: F16_ROWS(2, 8); break;
-    case 1: F16_ROWS(1, 16); break;
-    default: break;
-    }
-}
-
-static void to_f16(const float *x, int n, uint16_t *out) {
-    const float32x4_t hi = vdupq_n_f32(65504.f), lo = vdupq_n_f32(-65504.f);
-    for (int i = 0; i < n; i += 8) {
-        const float32x4_t a = vmaxq_f32(vminq_f32(vld1q_f32(x + i), hi), lo), b = vmaxq_f32(vminq_f32(vld1q_f32(x + i + 4), hi), lo);
-        vst1q_f16((__fp16 *)(out + i), vcvt_high_f16_f32(vcvt_f16_f32(a), b));
-    }
-}
-#define GEMM_F16 gemm_f16
-#define TO_F16 to_f16
+/* ------------------------------------------------------------------ kernel table exports */
+#if defined(TSTT_EMIT_ARM64_TABLES)
+/* Modular ARM64 dispatch: src/kernels.c is compiled ONCE for ARMv8.0 NEON, while sdot and fp16 GEMMs live in
+ * kernels_arm64_sdot.c and kernels_arm64_fp16.c (each compiled once for its ISA). Zero shared-kernel duplication. */
+extern void tstt_gemm_q8_sdot(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1);
+extern void tstt_gemm_f16_neon(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1);
+extern void tstt_to_f16_neon(const float *x, int n, uint16_t *out);
+const tstt_kernels tstt_kernels_neon = {"neon", GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
+                                        glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
+                                        quantize_rows_u8, LSTM_CELL};
+const tstt_kernels tstt_kernels_dotprod = {"neon+dotprod", GEMM_F32, tstt_gemm_q8_sdot, quantize_rows, layernorm, silu,
+                                           glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
+                                           quantize_rows_u8, LSTM_CELL};
+const tstt_kernels tstt_kernels_fp16 = {"neon+dotprod+fp16", GEMM_F32, tstt_gemm_q8_sdot, quantize_rows, layernorm, silu,
+                                        glu, softmax_add, dwconv, add, tstt_gemm_f16_neon, tstt_to_f16_neon, conv0, dw3x3s2,
+                                        NULL, q4_row, quantize_rows_u8, LSTM_CELL};
+#elif defined(TSTT_EMIT_X86_VNNI_TABLE)
+/* Modular x86-64 dispatch: AVX2 elementwise/f32/quantize/conv/q4/lstm compiled ONCE; AVX-VNNI int8 GEMMs live in
+ * kernels_x86_vnni.c. */
+extern void tstt_gemm_q8_vnni(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1);
+extern void tstt_gemm_q8u_vnni(const mat_t *W, const float *bias, const uint8_t *X, const float *xs, int M, float *Y, int n0, int n1);
+const tstt_kernels tstt_kernels_avx2 = {"avx2", GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
+                                        glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
+                                        quantize_rows_u8, LSTM_CELL};
+const tstt_kernels tstt_kernels_vnni = {"avx2+vnni", GEMM_F32, tstt_gemm_q8_vnni, quantize_rows, layernorm, silu,
+                                        glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, tstt_gemm_q8u_vnni, q4_row,
+                                        quantize_rows_u8, LSTM_CELL};
 #else
-#define GEMM_F16 NULL
-#define TO_F16 NULL
+const tstt_kernels TSTT_KNAME = {TSTT_SIMD_NAME, GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
+                                 glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
+                                 quantize_rows_u8, LSTM_CELL};
 #endif
-
-const tstt_kernels TSTT_KNAME = {TSTT_SIMD_NAME, gemm_f32, gemm_q8, quantize_rows, layernorm, silu,
-                                 glu, softmax_add, dwconv, add, GEMM_F16, TO_F16, conv0, dw3x3s2, GEMM_Q8U, q4_row,
-                                 quantize_rows_u8, lstm_cell};

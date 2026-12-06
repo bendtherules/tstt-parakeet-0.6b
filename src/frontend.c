@@ -23,8 +23,13 @@ static float tw_c[NC / 2], tw_s[NC / 2], rt_c[NC + 1], rt_s[NC + 1];
 static int fft_done = 0;
 static void fft_init(void) {
     if (fft_done) return;
+#ifdef TSTT_FLOAT_ONLY
+    for (int i = 0; i < NC / 2; i++) tw_c[i] = cosf(2.0f * (float)M_PI * i / NC), tw_s[i] = -sinf(2.0f * (float)M_PI * i / NC);
+    for (int k = 0; k <= NC; k++) rt_c[k] = cosf(2.0f * (float)M_PI * k / NFFT), rt_s[k] = -sinf(2.0f * (float)M_PI * k / NFFT);
+#else
     for (int i = 0; i < NC / 2; i++) tw_c[i] = (float)cos(2.0 * M_PI * i / NC), tw_s[i] = (float)-sin(2.0 * M_PI * i / NC);
     for (int k = 0; k <= NC; k++) rt_c[k] = (float)cos(2.0 * M_PI * k / NFFT), rt_s[k] = (float)-sin(2.0 * M_PI * k / NFFT);
+#endif
     fft_done = 1;
 }
 /* Called from model load, so the tables exist before any (possibly concurrent) transcription. */
@@ -52,8 +57,7 @@ static void fft256(float *re, float *im) {
     }
 }
 /* power spectrum |X[k]|^2, k = 0..256, of a real 512-sample frame (packed as 256 complex values) */
-static void power512(const float *x, float *pw) {
-    float re[NC], im[NC];
+static void power512(const float *x, float *pw, float *re, float *im) {
     for (int n = 0; n < NC; n++) re[n] = x[2 * n], im[n] = x[2 * n + 1];
     fft256(re, im);
     for (int k = 0; k <= NC; k++) {
@@ -77,25 +81,25 @@ static inline float pre(const float *x, int L, int j) {
 }
 
 /* Log-mel of frames [t0, t1) into mel [T][80] (rows t0..t1-1), before normalization. Frames are independent, so
- * the caller may compute ranges in parallel. */
-void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel) {
+ * the caller may compute ranges in parallel. scr: TSTT_MEL_SCRATCH_FLOATS floats (keeps C stack < 512 B for MCUs). */
+void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel, float *scr) {
     const int pad = NFFT / 2;
-    float fr[NFFT], pw[NBIN];
-    int lo[NMEL], hi[NMEL]; /* non-zero range of each mel filter */
+    float *fr = scr, *pw = fr + NFFT, *re = pw + NBIN, *im = re + NC;
+    uint16_t lo[NMEL], hi[NMEL]; /* non-zero range of each mel filter (320 bytes on stack) */
     for (int m = 0; m < NMEL; m++) {
         lo[m] = NBIN, hi[m] = 0;
         for (int k = 0; k < NBIN; k++)
-            if (fb[m * NBIN + k] != 0.f) { lo[m] = k < lo[m] ? k : lo[m]; hi[m] = k + 1; }
+            if (fb[m * NBIN + k] != 0.f) { lo[m] = (uint16_t)(k < lo[m] ? k : lo[m]); hi[m] = (uint16_t)(k + 1); }
     }
     const int woff = (NFFT - WIN) / 2;
     for (int t = t0; t < t1; t++) {
         const int j0 = t * HOP + woff - pad; /* first signal index of this window */
-        memset(fr, 0, sizeof fr);
+        memset(fr, 0, sizeof(float) * NFFT);
         if (j0 >= 1 && j0 + WIN <= L)
             for (int n = 0; n < WIN; n++) fr[woff + n] = (audio[j0 + n] - 0.97f * audio[j0 + n - 1]) * window[n];
         else
             for (int n = 0; n < WIN; n++) fr[woff + n] = pre(audio, L, j0 + n) * window[n];
-        power512(fr, pw);
+        power512(fr, pw, re, im);
         for (int m = 0; m < NMEL; m++) {
             const float *w = fb + m * NBIN;
             float acc = 0.f;
@@ -104,16 +108,29 @@ void tstt_mel_range(const float *window, const float *fb, const float *audio, in
         }
     }
 }
+void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel) {
+    float scr[TSTT_MEL_SCRATCH_FLOATS];
+    tstt_mel_range_s(window, fb, audio, L, t0, t1, mel, scr);
+}
 
 /* per-feature mean/std normalization over the T frames, in place */
 void tstt_mel_normalize(float *mel, int T) {
     for (int m = 0; m < NMEL; m++) {
+#ifdef TSTT_FLOAT_ONLY
+        float mean = 0.f, var = 0.f;
+        for (int t = 0; t < T; t++) mean += mel[(size_t)t * NMEL + m];
+        mean /= (float)T;
+        for (int t = 0; t < T; t++) { float d = mel[(size_t)t * NMEL + m] - mean; var += d * d; }
+        float sd = sqrtf(var / (float)(T > 1 ? T - 1 : 1)) + 1e-5f;
+        for (int t = 0; t < T; t++) mel[(size_t)t * NMEL + m] = (mel[(size_t)t * NMEL + m] - mean) / sd;
+#else
         double mean = 0, var = 0;
         for (int t = 0; t < T; t++) mean += mel[(size_t)t * NMEL + m];
         mean /= T;
         for (int t = 0; t < T; t++) var += (mel[(size_t)t * NMEL + m] - mean) * (mel[(size_t)t * NMEL + m] - mean);
         float sd = (float)sqrt(var / (T > 1 ? T - 1 : 1)) + 1e-5f;
         for (int t = 0; t < T; t++) mel[(size_t)t * NMEL + m] = (float)((mel[(size_t)t * NMEL + m] - mean) / sd);
+#endif
     }
 }
 

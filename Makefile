@@ -41,6 +41,10 @@ ifneq (,$(filter $(ARCH),arm64 aarch64))
   KFLAGS_neon    := -march=armv8-a -DTSTT_NO_DOTPROD
   KFLAGS_dotprod := -march=armv8.2-a+dotprod
   KFLAGS_fp16    := -march=armv8.2-a+dotprod+fp16
+  KSRC_neon      := src/kernels.c
+  KSRC_dotprod   := src/kernels_arm64_sdot.c
+  KSRC_fp16      := src/kernels_arm64_fp16.c
+  KEXTRA_neon    := -DTSTT_EMIT_ARM64_TABLES
 else ifeq ($(ARCH),x86_64)
   BASEFLAGS ?=
   DISPATCH  := -DTSTT_DISPATCH_X86
@@ -48,13 +52,19 @@ else ifeq ($(ARCH),x86_64)
   KFLAGS_base :=
   KFLAGS_avx2 := -mavx2 -mfma
   KFLAGS_vnni := -mavx2 -mfma -mavxvnni
+  KSRC_base   := src/kernels.c
+  KSRC_avx2   := src/kernels.c
+  KSRC_vnni   := src/kernels_x86_vnni.c
+  KEXTRA_avx2 := -DTSTT_EMIT_X86_VNNI_TABLE
 else
   BASEFLAGS ?= $(SIMDFLAGS)
   DISPATCH  :=
   KVARIANTS := default
   KFLAGS_default := $(SIMDFLAGS)
+  KSRC_default   := src/kernels.c
 endif
 
+KSRC_scalar := src/kernels.c
 SRC_COMMON = src/frontend.c src/model.c src/wav.c src/dispatch.c src/threads.c
 # `tstt serve` (the local app for the web app): HTTP + WebSocket server, segmenter. POSIX only (not in WASM builds).
 SERVE_SRC  = cli/serve.c cli/ws.c cli/segmenter.c
@@ -70,8 +80,8 @@ all: build/tstt build/tstt-scalar
 build/%.o: src/%.c $(HDRS) | build
 	$(CC) $(CFLAGS) $(BASEFLAGS) $(DISPATCH) -c $< -o $@
 
-build/kernels_%.o: src/kernels.c $(HDRS) | build
-	$(CC) $(CFLAGS) $(KFLAGS_$*) $(call KNAME,$*) -c $< -o $@
+build/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_x86_vnni.c $(HDRS) | build
+	$(CC) $(CFLAGS) $(KFLAGS_$*) $(KEXTRA_$*) $(call KNAME,$*) -c $(KSRC_$*) -o $@
 
 build/libtstt.a: $(LIBOBJ)
 	@rm -f $@
@@ -89,9 +99,9 @@ $(SHLIB): $(LIBOBJ)
 else
 SHLIB = build/libtstt.so
 PICOBJ = $(patsubst build/%,build/pic/%,$(LIBOBJ))
-build/pic/kernels_%.o: src/kernels.c $(HDRS)
+build/pic/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_x86_vnni.c $(HDRS)
 	@mkdir -p build/pic
-	$(CC) $(CFLAGS) -fPIC $(KFLAGS_$*) $(call KNAME,$*) -c $< -o $@
+	$(CC) $(CFLAGS) -fPIC $(KFLAGS_$*) $(KEXTRA_$*) $(call KNAME,$*) -c $(KSRC_$*) -o $@
 build/pic/%.o: src/%.c $(HDRS)
 	@mkdir -p build/pic
 	$(CC) $(CFLAGS) -fPIC $(BASEFLAGS) $(DISPATCH) -c $< -o $@
@@ -133,9 +143,9 @@ build/bench_gemm: tests/bench_gemm.c build/libtstt.a | build
 	$(CC) $(CFLAGS) $(BASEFLAGS) -DTSTT_BENCH_THREADS $^ $(LIBS) -o $@
 
 # sanitizer builds: everything compiled with ASan + UBSan, abort on the first report
-build/asan/kernels_%.o: src/kernels.c $(HDRS)
+build/asan/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_x86_vnni.c $(HDRS)
 	@mkdir -p build/asan
-	$(CC) $(CFLAGS) $(SAN) $(KFLAGS_$*) $(call KNAME,$*) -c $< -o $@
+	$(CC) $(CFLAGS) $(SAN) $(KFLAGS_$*) $(KEXTRA_$*) $(call KNAME,$*) -c $(KSRC_$*) -o $@
 build/asan/%.o: src/%.c $(HDRS)
 	@mkdir -p build/asan
 	$(CC) $(CFLAGS) $(SAN) $(BASEFLAGS) $(DISPATCH) -c $< -o $@
@@ -165,8 +175,8 @@ release:
 # first run checks the no-AVX2 fallback dispatch and the second the AVX2 table.
 test-x86: tests/test_kernels.c src/*.c $(HDRS)
 	mkdir -p build/x86
-	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -DTSTT_KNAME=tstt_kernels_avx2 -c src/kernels.c -o build/x86/kernels_avx2.o
-	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -mavxvnni -DTSTT_KNAME=tstt_kernels_vnni -c src/kernels.c -o build/x86/kernels_vnni.o
+	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -DTSTT_EMIT_X86_VNNI_TABLE -c src/kernels.c -o build/x86/kernels_avx2.o
+	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -mavxvnni -c src/kernels_x86_vnni.c -o build/x86/kernels_vnni.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_KNAME=tstt_kernels_base -c src/kernels.c -o build/x86/kernels_base.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_SCALAR -DTSTT_KNAME=tstt_kernels_scalar -c src/kernels.c -o build/x86/kernels_scalar.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_DISPATCH_X86 -c src/dispatch.c -o build/x86/dispatch.o

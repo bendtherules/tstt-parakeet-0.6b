@@ -4,14 +4,16 @@
 #define _POSIX_C_SOURCE 200809L /* pread */
 #endif
 #include <math.h>
+#ifndef TSTT_NO_STDIO
 #include <stdarg.h>
 #include <stdio.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include "internal.h"
 #include "tstt.h"
 
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(TSTT_NO_STDIO)
 #define TSTT_HAVE_MMAP 1
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -98,26 +100,56 @@ struct tstt_model {
     int tdt, tH, tJ, max_sym, n_dur, dur[MAX_DUR];
     mat_t t_gx, t_whh;        /* [V+1][4H] input-gate table (embedding @ W_ih^T + biases), [4H][H] recurrent weights */
     lin_t t_pred, t_enc, t_out; /* joint: [J][H], [J][d], [V+1+n_dur][J] */
+    /* default session state for tstt_transcribe() / tstt_set_threads(); immutable model can also be shared by
+     * multiple independent tstt_state instances concurrently */
+    tstt_state *def;
+#ifndef TSTT_NO_STDIO
+    char dump_dir[512];
+    char info[384];
+#endif
+};
+
+struct tstt_state {
+    const tstt_model *m;
     /* execution: main context (pool when threads > 1) and one pool-less context per thread for attention tasks */
     tstt_ctx ctx;
     tstt_ctx *tctx;
     int nthreads;
-    /* Position-row cache (int8 attention). linear_pos(pe) row r of a T-frame utterance depends only on the offset
-     * T-1-r, and every later step (per-head split, per-row quantization, row sums) is per row: so the quantized rows
-     * for offsets pc_T-1 .. -(pc_T-1) serve every utterance with T <= pc_T, bit for bit. [layer][head][2 pc_T - 1]
-     * rows of kw bytes, scales, row sums (gemm_q8u tables). Built by the first utterance longer than pc_T (up to
-     * POS_CACHE_BYTES); longer utterances compute their rows as before. */
+    int err; /* per-call error flag (allocation failure) */
+    /* Position-row cache (int8 attention). Built by the first utterance longer than pc_T (up to POS_CACHE_BYTES). */
     int pc_T;
-    size_t pc_bytes; /* heap held by the position cache */
+    size_t pc_bytes;
     int8_t *pc_q;
     float *pc_s;
     int32_t *pc_sum;
-    uint8_t *arena; /* per-utterance work memory, kept between calls (grown to the largest utterance so far) */
+    uint8_t *arena; /* per-utterance work memory, kept between calls (or caller-provided when arena_ext != 0) */
     size_t arena_cap;
-    char dump_dir[512];
-    char info[384];
+    int arena_ext;
 };
 
+/* Tiny stdio-free tensor name builder (avoids pulling printf_core when TSTT_NO_STDIO is set). */
+static char *nm_put(char *p, char *end, const char *s) {
+    while (*s && p + 1 < end) *p++ = *s++;
+    *p = 0;
+    return p;
+}
+static char *nm_u32(char *p, char *end, unsigned v) {
+    char d[12];
+    int n = 0;
+    do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n > 0 && p + 1 < end) *p++ = d[--n];
+    *p = 0;
+    return p;
+}
+static void nm_join(char *dst, size_t cap, const char *a, const char *b) {
+    char *p = nm_put(dst, dst + cap, a);
+    nm_put(p, dst + cap, b);
+}
+
+#ifdef TSTT_NO_STDIO
+static void fail(tstt_model *m, const char *fmt, ...) { (void)fmt; m->err = 1; }
+#define LOG_ERR(...) ((void)0)
+#else
 static void fail(tstt_model *m, const char *fmt, ...) {
     if (!m->err) { /* first error only: later ones are usually consequences */
         va_list ap;
@@ -129,6 +161,8 @@ static void fail(tstt_model *m, const char *fmt, ...) {
     }
     m->err = 1;
 }
+#define LOG_ERR(...) fprintf(stderr, __VA_ARGS__)
+#endif
 
 static void *own(tstt_model *m, size_t n) {
     void *p = malloc(n ? n : 1);
@@ -272,12 +306,20 @@ static mat_t MAT(tstt_model *m, const char *name, int N, int K) {
     w.N = N;
     w.K = K;
     if (t->dtype == DT_F32) {
+#ifdef TSTT_NO_F32
+        fail(m, "%s: f32 matrices disabled (TSTT_NO_F32)", name);
+        return w;
+#else
         if (K % 4) { fail(m, "%s: K=%d not a multiple of 4", name, K); return w; }
         w.f = (const float *)(m->base + t->offset);
         m->n_f32++;
         return w;
+#endif
     }
     if (t->dtype == DT_F16) { /* f16 GEMM where the kernel table has one (and not --dequant), else widened to f32 */
+#ifdef TSTT_NO_F32
+        if (!m->k->gemm_f16 || (m->flags & TSTT_FLAG_DEQUANT)) { fail(m, "%s: f16 fallback disabled (TSTT_NO_F32)", name); return w; }
+#endif
         if (K % 8) { fail(m, "%s: K=%d not a multiple of 8", name, K); return w; }
         const uint16_t *h = (const uint16_t *)(m->base + t->offset);
         m->n_f16++;
@@ -337,7 +379,7 @@ static mat_t MAT(tstt_model *m, const char *name, int N, int K) {
         /* stored in the file (tools/add_rowsums.py: optional raw-bytes tensor "<name>.ws", N little-endian int32, int8
          * per-channel matrices only): used in place, so loading does not read (page in) every weight */
         char wn[80];
-        snprintf(wn, sizeof wn, "%s.ws", name);
+        nm_join(wn, sizeof wn, name, ".ws");
         const tdir_t *st = t->dtype == DT_I8 && m->file_wsum ? find(m, wn) : NULL;
         if (st && st->dtype == DT_BYTES && st->nbytes == 4ull * (uint64_t)N && !(m->flags & TSTT_FLAG_NO_FILE_ROWSUMS)) {
             const int32_t *fs = (const int32_t *)(m->base + st->offset); /* offset 64-byte aligned (check_entry) */
@@ -362,8 +404,8 @@ static mat_t MAT(tstt_model *m, const char *name, int N, int K) {
 
 static lin_t LIN(tstt_model *m, const char *prefix, int N, int K) {
     char a[128], b[128]; /* prefix (< 96 chars) + ".w" */
-    snprintf(a, sizeof a, "%s.w", prefix);
-    snprintf(b, sizeof b, "%s.b", prefix);
+    nm_join(a, sizeof a, prefix, ".w");
+    nm_join(b, sizeof b, prefix, ".b");
     lin_t l;
     l.w = MAT(m, a, N, K);
     l.b = F32(m, b, (uint64_t)N, 0);
@@ -371,13 +413,14 @@ static lin_t LIN(tstt_model *m, const char *prefix, int N, int K) {
 }
 static ln_t LN(tstt_model *m, const char *prefix, int d, int required) {
     char a[128], b[128]; /* prefix (< 96 chars) + ".w" */
-    snprintf(a, sizeof a, "%s.g", prefix);
-    snprintf(b, sizeof b, "%s.b", prefix);
+    nm_join(a, sizeof a, prefix, ".g");
+    nm_join(b, sizeof b, prefix, ".b");
     ln_t l = {F32(m, a, (uint64_t)d, !required), F32(m, b, (uint64_t)d, !required)}; /* absent when folded */
     if (!l.g != !l.b) fail(m, "%s: gamma and beta must both be present or both absent", prefix);
     return l;
 }
 
+#ifndef TSTT_NO_TDT
 /* TDT head: shapes from the hyper-parameters; tdt.cfg = bytes [max_symbols, n_durations, durations...] */
 static void load_tdt(tstt_model *m) {
     const int H = m->tH, J = m->tJ, V1 = m->n_vocab + 1;
@@ -397,18 +440,17 @@ static void load_tdt(tstt_model *m) {
     m->t_enc = LIN(m, "tdt.enc", J, m->d);
     m->t_out = LIN(m, "tdt.out", V1 + m->n_dur, J);
 }
+#endif
 
 static tstt_model *init(tstt_model *m, int flags) {
     const uint8_t *b = m->base;
     m->flags = flags;
     m->k = tstt_pick_kernels(flags);
-    m->ctx.k = m->k;
-    m->nthreads = 1;
-    if (m->size < HDR_SIZE || memcmp(b, "TSTT", 4) != 0) { fprintf(stderr, "tstt: bad magic or truncated header\n"); tstt_free(m); return NULL; }
+    if (m->size < HDR_SIZE || memcmp(b, "TSTT", 4) != 0) { LOG_ERR("tstt: bad magic or truncated header\n"); tstt_free(m); return NULL; }
     uint32_t hdr[18];
     memcpy(hdr, b + 4, sizeof hdr);
-    if (hdr[0] != 1 && hdr[0] != 2) { fprintf(stderr, "tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
-    if (hdr[1] < 1 || hdr[1] > (m->size - HDR_SIZE) / sizeof(tdir_t)) { fprintf(stderr, "tstt: bad tensor count %u\n", hdr[1]); tstt_free(m); return NULL; }
+    if (hdr[0] != 1 && hdr[0] != 2) { LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
+    if (hdr[1] < 1 || hdr[1] > (m->size - HDR_SIZE) / sizeof(tdir_t)) { LOG_ERR("tstt: bad tensor count %u\n", hdr[1]); tstt_free(m); return NULL; }
     m->n_tensors = (int)hdr[1];
     const uint32_t *hp = hdr + 2;
     m->n_layers = (int)hp[0]; m->d = (int)hp[1]; m->H = (int)hp[2]; m->dff = (int)hp[3]; m->ksz = (int)hp[4];
@@ -424,7 +466,7 @@ static tstt_model *init(tstt_model *m, int flags) {
         hp[1] % hp[2] || (hp[1] / hp[2]) % 4 || hp[3] < 4 || hp[3] > 65536 || hp[3] % 4 || hp[4] < 1 ||
         hp[4] > MAX_KSZ || hp[4] % 2 == 0 || hp[9] < 1 || hp[9] > 65535 || hp[5] != NMEL || hp[6] != NFFT ||
         hp[7] != HOP || hp[8] != WIN) {
-        fprintf(stderr, "tstt: unsupported hparams\n");
+        LOG_ERR("tstt: unsupported hparams\n");
         tstt_free(m);
         return NULL;
     }
@@ -449,21 +491,29 @@ static tstt_model *init(tstt_model *m, int flags) {
     } else {
         for (int i = 0; i < 2; i++) {
             char a[32], b[32], c[32];
-            snprintf(a, sizeof a, "sub.dw%d.w", i + 2); snprintf(b, sizeof b, "sub.dw%d.b", i + 2);
-            snprintf(c, sizeof c, "sub.pw%d", i + 2);
+            char *pa = nm_u32(nm_put(a, a + sizeof a, "sub.dw"), a + sizeof a, (unsigned)(i + 2));
+            nm_put(pa, a + sizeof a, ".w");
+            char *pb = nm_u32(nm_put(b, b + sizeof b, "sub.dw"), b + sizeof b, (unsigned)(i + 2));
+            nm_put(pb, b + sizeof b, ".b");
+            nm_u32(nm_put(c, c + sizeof c, "sub.pw"), c + sizeof c, (unsigned)(i + 2));
             m->dw_w[i] = F32(m, a, 9ull * C, 0);
             m->dw_b[i] = F32(m, b, (uint64_t)C, 0);
             m->pw[i] = LIN(m, c, C, C);
         }
         m->sub_out = LIN(m, "sub.out", d, NMEL / 8 * C);
     }
+#ifdef TSTT_NO_TDT
+    m->no_wsum = 0;
+#else
     m->no_wsum = m->tH && !(flags & TSTT_FLAG_CTC); /* TDT decoding: the CTC head is not used */
+#endif
     m->dec = LIN(m, "dec", V, d);
     m->no_wsum = 0;
     for (int i = 0; i < m->n_layers && !m->err; i++) {
         layer_t *l = &m->L[i];
         char p[96];
-#define P(s) (snprintf(p, sizeof p, "l%d.%s", i, s), p)
+        char *lp = nm_put(nm_u32(nm_put(p, p + sizeof p, "l"), p + sizeof p, (unsigned)i), p + sizeof p, ".");
+#define P(s) (nm_put(lp, p + sizeof p, s), p)
         l->ffn_ln[0] = LN(m, P("ffn1.ln"), d, 0); l->ffn1[0] = LIN(m, P("ffn1.l1"), dff, d); l->ffn2[0] = LIN(m, P("ffn1.l2"), d, dff);
         l->ffn_ln[1] = LN(m, P("ffn2.ln"), d, 0); l->ffn1[1] = LIN(m, P("ffn2.l1"), dff, d); l->ffn2[1] = LIN(m, P("ffn2.l2"), d, dff);
         l->att_ln = LN(m, P("att.ln"), d, 0);
@@ -477,19 +527,25 @@ static tstt_model *init(tstt_model *m, int flags) {
         l->out_ln = LN(m, P("out.ln"), d, 1);
 #undef P
     }
+#ifndef TSTT_NO_TDT
     m->no_wsum = (flags & TSTT_FLAG_CTC) != 0; /* CTC decoding: the TDT head is not used */
     if (m->tH) load_tdt(m);
     m->no_wsum = 0;
+#endif
     const tdir_t *vt = find(m, "vocab");
     if (!vt || vt->dtype != DT_BYTES || vt->ndim != 1) fail(m, "missing vocab");
     if (m->err) { tstt_free(m); return NULL; }
+#ifdef TSTT_NO_TDT
+    m->tdt = 0;
+#else
     m->tdt = m->tH && !(flags & TSTT_FLAG_CTC);
+#endif
     m->vocab = (const char **)own(m, sizeof(char *) * m->n_vocab);
     if (!m->vocab) { tstt_free(m); return NULL; }
     const char *s = (const char *)(m->base + vt->offset), *end = s + vt->nbytes;
     for (int i = 0; i < m->n_vocab; i++) { /* bounded walk over NUL-separated pieces */
         const char *z = (const char *)memchr(s, 0, (size_t)(end - s));
-        if (!z) { fprintf(stderr, "tstt: vocab has fewer than %d pieces\n", m->n_vocab); tstt_free(m); return NULL; }
+        if (!z) { LOG_ERR("tstt: vocab has fewer than %d pieces\n", m->n_vocab); tstt_free(m); return NULL; }
         m->vocab[i] = s;
         s = z + 1;
     }
@@ -498,7 +554,10 @@ static tstt_model *init(tstt_model *m, int flags) {
     for (int i = 0; i < m->n_layers; i++)
         for (int j = 0; j < 2; j++) m->ffn_fused &= tstt_gemm_q8(&m->L[i].ffn1[j].w) && tstt_gemm_q8(&m->L[i].ffn2[j].w);
     tstt_frontend_init();
+    m->def = tstt_state_new(m);
+    if (!m->def) { tstt_free(m); return NULL; }
 
+#ifndef TSTT_NO_STDIO
     char wdesc[160];
     if (m->n_q4)
         snprintf(wdesc, sizeof wdesc, "int4 (%d matrices: %d g16, %d g32, %d other%s)%s", m->n_q4, m->n_q4g16, m->n_q4g32,
@@ -515,11 +574,12 @@ static tstt_model *init(tstt_model *m, int flags) {
     snprintf(m->info, sizeof m->info, "%s L=%d d=%d H=%d ff=%d k=%d vocab=%d head=%s weights=%s%s attention=%s kernels=%s%s",
              m->sub_type == SUB_STRIDING ? "conformer" : "fastconformer", m->n_layers, m->d, m->H, m->dff, m->ksz, m->n_vocab, head, wdesc, (flags & TSTT_FLAG_DEQUANT) ? " (dequantized to f32)" : "",
              m->attn_q8 ? "int8" : "f32", m->k->name, tstt_gemm_backend());
+#endif
     return m;
 }
 
 tstt_model *tstt_load_from_memory_ex(const void *buf, size_t size, int flags) {
-    if (!buf || ((uintptr_t)buf & 63)) { fprintf(stderr, "tstt: model buffer must be non-NULL and 64-byte aligned\n"); return NULL; }
+    if (!buf || ((uintptr_t)buf & 63)) { LOG_ERR("tstt: model buffer must be non-NULL and 64-byte aligned\n"); return NULL; }
     tstt_model *m = (tstt_model *)calloc(1, sizeof *m);
     if (!m) return NULL;
     m->base = (const uint8_t *)buf;
@@ -530,6 +590,10 @@ tstt_model *tstt_load_from_memory_ex(const void *buf, size_t size, int flags) {
 tstt_model *tstt_load_from_memory(const void *buf, size_t size) { return tstt_load_from_memory_ex(buf, size, 0); }
 
 tstt_model *tstt_load_ex(const char *path, int flags) {
+#ifdef TSTT_NO_STDIO
+    (void)path; (void)flags;
+    return NULL;
+#else
     tstt_model *m = (tstt_model *)calloc(1, sizeof *m);
     if (!m) return NULL;
 #ifdef TSTT_HAVE_MMAP
@@ -565,82 +629,126 @@ tstt_model *tstt_load_ex(const char *path, int flags) {
     m->base = (const uint8_t *)a;
     m->size = (size_t)n;
     m->fd = -1;
-#endif
     return init(m, flags);
+#endif
+#endif
 }
 tstt_model *tstt_load(const char *path) { return tstt_load_ex(path, 0); }
 
-void tstt_free(tstt_model *m) {
-    if (!m) return;
-#ifdef TSTT_HAVE_MMAP
-    if (m->mapped) munmap((void *)m->base, m->size);
-#endif
-    for (int i = 0; i < m->n_owned; i++) free(m->owned[i]);
-    free(m->owned);
-    tstt_set_threads(m, 1);
-    tstt_qbuf_free(&m->ctx.qb);
-    tstt_qbuf_free(&m->ctx.qa);
-    free(m->arena);
-    free(m->pc_q);
-    free(m->pc_s);
-    free(m->pc_sum);
-    free(m);
+tstt_state *tstt_state_new(const tstt_model *m) {
+    if (!m) return NULL;
+    tstt_state *st = (tstt_state *)calloc(1, sizeof *st);
+    if (!st) return NULL;
+    st->m = m;
+    st->ctx.k = m->k;
+    st->nthreads = 1;
+    return st;
 }
-
-int tstt_set_threads(tstt_model *m, int n) {
-    if (!m) return -1;
+void tstt_state_free(tstt_state *st) {
+    if (!st) return;
+    tstt_state_set_threads(st, 1);
+    tstt_qbuf_free(&st->ctx.qb);
+    tstt_qbuf_free(&st->ctx.qa);
+    if (!st->arena_ext) free(st->arena);
+    free(st->pc_q);
+    free(st->pc_s);
+    free(st->pc_sum);
+    free(st);
+}
+int tstt_state_set_arena(tstt_state *st, void *buf, size_t cap) {
+    if (!st) return -1;
+    if (buf && ((uintptr_t)buf & 63)) return -1;
+    if (!st->arena_ext) free(st->arena);
+    st->arena = (uint8_t *)buf;
+    st->arena_cap = buf ? cap : 0;
+    st->arena_ext = buf != NULL;
+    return 0;
+}
+int tstt_state_set_threads(tstt_state *st, int n) {
+    if (!st) return -1;
     if (n < 1) n = 1;
     if (n > 64) n = 64;
-    if (n == m->nthreads && (n == 1 || m->ctx.pool)) return n;
-    tstt_pool_free(m->ctx.pool);
-    m->ctx.pool = NULL;
-    for (int i = 0; m->tctx && i < m->nthreads; i++) tstt_qbuf_free(&m->tctx[i].qb);
-    free(m->tctx);
-    m->tctx = NULL;
-    m->nthreads = 1;
+    if (n == st->nthreads && (n == 1 || st->ctx.pool)) return n;
+    tstt_pool_free(st->ctx.pool);
+    st->ctx.pool = NULL;
+    for (int i = 0; st->tctx && i < st->nthreads; i++) tstt_qbuf_free(&st->tctx[i].qb);
+    free(st->tctx);
+    st->tctx = NULL;
+    st->nthreads = 1;
     if (n == 1) return 1;
     tstt_pool *p = tstt_pool_new(n);
     if (!p) return 1; /* threads compiled out or unavailable: stay on one thread */
     n = tstt_pool_size(p);
     tstt_ctx *t = (tstt_ctx *)calloc((size_t)n, sizeof *t);
     if (!t) { tstt_pool_free(p); return 1; }
-    for (int i = 0; i < n; i++) t[i].k = m->k;
-    m->ctx.pool = p;
-    m->tctx = t;
-    m->nthreads = n;
+    for (int i = 0; i < n; i++) t[i].k = st->m->k;
+    st->ctx.pool = p;
+    st->tctx = t;
+    st->nthreads = n;
     return n;
 }
-int tstt_get_threads(const tstt_model *m) { return m ? m->nthreads : 0; }
+int tstt_state_get_threads(const tstt_state *st) { return st ? st->nthreads : 0; }
+void tstt_state_bytes(const tstt_state *st, size_t *arena, size_t *pos_cache, int *pos_cache_frames) {
+    if (arena) *arena = st ? st->arena_cap : 0;
+    if (pos_cache) *pos_cache = st ? st->pc_bytes : 0;
+    if (pos_cache_frames) *pos_cache_frames = st ? st->pc_T : 0;
+}
+
+void tstt_free(tstt_model *m) {
+    if (!m) return;
+    tstt_state_free(m->def);
+#ifdef TSTT_HAVE_MMAP
+    if (m->mapped) munmap((void *)m->base, m->size);
+#endif
+    for (int i = 0; i < m->n_owned; i++) free(m->owned[i]);
+    free(m->owned);
+    free(m);
+}
+
+int tstt_set_threads(tstt_model *m, int n) { return m ? tstt_state_set_threads(m->def, n) : -1; }
+int tstt_get_threads(const tstt_model *m) { return m ? tstt_state_get_threads(m->def) : 0; }
 void tstt_session_bytes(const tstt_model *m, size_t *arena, size_t *pos_cache, int *pos_cache_frames) {
-    if (arena) *arena = m ? m->arena_cap : 0;
-    if (pos_cache) *pos_cache = m ? m->pc_bytes : 0;
-    if (pos_cache_frames) *pos_cache_frames = m ? m->pc_T : 0;
+    tstt_state_bytes(m ? m->def : NULL, arena, pos_cache, pos_cache_frames);
 }
 
 void tstt_set_dump_dir(tstt_model *m, const char *dir) {
+#ifdef TSTT_NO_STDIO
+    (void)m; (void)dir;
+#else
     snprintf(m->dump_dir, sizeof m->dump_dir, "%s", dir ? dir : "");
+#endif
 }
-const char *tstt_info(const tstt_model *m) { return m->info; }
+const char *tstt_info(const tstt_model *m) {
+#ifdef TSTT_NO_STDIO
+    return m ? m->k->name : "";
+#else
+    return m->info;
+#endif
+}
 
-static void dump(tstt_model *m, const char *name, const float *x, size_t n) {
+static void dump(const tstt_model *m, const char *name, const float *x, size_t n) {
+#ifdef TSTT_NO_STDIO
+    (void)m; (void)name; (void)x; (void)n;
+#else
     if (!m->dump_dir[0]) return;
     char p[600];
     snprintf(p, sizeof p, "%s/%s.f32", m->dump_dir, name);
     FILE *f = fopen(p, "wb");
     if (f) { fwrite(x, sizeof(float), n, f); fclose(f); }
+#endif
 }
 
 /* ------------------------------------------------------------------ forward pieces */
-static void gemm(tstt_model *m, const mat_t *w, const float *bias, const float *x, int M, float *y) {
-    if (tstt_gemm(&m->ctx, w, bias, x, M, y)) m->err = 1;
+static void gemm(tstt_state *st, const mat_t *w, const float *bias, const float *x, int M, float *y) {
+    if (tstt_gemm(&st->ctx, w, bias, x, M, y)) st->err = 1;
 }
-static void linear(tstt_model *m, const lin_t *l, const float *x, int M, float *y) { gemm(m, &l->w, l->b, x, M, y); }
+static void linear(tstt_state *st, const lin_t *l, const float *x, int M, float *y) { gemm(st, &l->w, l->b, x, M, y); }
 /* y = x W^T + b, then acc += y (residual) inside the GEMM's column tasks; xq: x already quantized (or NULL) */
-static void linear_add(tstt_model *m, const lin_t *l, const float *x, const qbuf_t *xq, int M, float *y, float *acc) {
-    if (tstt_gemm_ex(&m->ctx, &l->w, l->b, x, xq, M, y, acc)) m->err = 1;
+static void linear_add(tstt_state *st, const lin_t *l, const float *x, const qbuf_t *xq, int M, float *y, float *acc) {
+    if (tstt_gemm_ex(&st->ctx, &l->w, l->b, x, xq, M, y, acc)) st->err = 1;
 }
 
-/* Elementwise work split over rows (or element ranges) with the model's pool. Every element is computed by the same
+/* Elementwise work split over rows (or element ranges) with the state's pool. Every element is computed by the same
  * code whatever the split, so results do not depend on the thread count. */
 typedef struct { const tstt_model *m; const float *x, *y, *g, *b; float *o; int D; } ew_t;
 static void ln_rows(void *a, int i0, int i1) {
@@ -652,7 +760,10 @@ static void glu_rows(void *a, int i0, int i1) {
     const ew_t *e = (const ew_t *)a;
     e->m->k->glu(e->x + (size_t)i0 * 2 * e->D, i1 - i0, e->D, e->o + (size_t)i0 * e->D);
 }
-static void silu_par(tstt_model *m, float *x, int n) { ew_t e = {m, 0, 0, 0, 0, x, 0}; tstt_parallel_for(m->ctx.pool, n, 8, 1 << 14, silu_range, &e); }
+static void silu_par(const tstt_model *m, tstt_state *st, float *x, int n) {
+    ew_t e = {m, 0, 0, 0, 0, x, 0};
+    tstt_parallel_for(st->ctx.pool, n, 8, 1 << 14, silu_range, &e);
+}
 
 /* conv0 (1->C, 3x3, stride 2, pad 1) + ReLU for one output time row t of the [t][f][c] activation (kernel table) */
 static void conv0_row(const tstt_model *m, const float *mel, int T, int t, float *o) {
@@ -662,7 +773,10 @@ static void conv0_row(const tstt_model *m, const float *mel, int T, int t, float
 /* Conv2d(1->C,3x3,s2,p1)+ReLU, Conv2d(C->C,3x3,s2,p1)+ReLU, Linear(C*F2 -> d). mel [T][80] -> x [T2][d].
  * Processed in chunks of CH output frames so only O(CH) rows of the large intermediate maps are ever live.
  * Scratch: a1 (conv0 rows of a chunk), col (im2col for conv2), a2 (conv2 out, [t][f][c]); sizes from sub_scratch. */
-#define SUB_CH 8
+#ifndef TSTT_SUB_CH
+#define TSTT_SUB_CH 8
+#endif
+#define SUB_CH TSTT_SUB_CH
 static void sub_scratch(const tstt_model *m, size_t sz[3]) {
     const int C = m->C, F1 = (NMEL - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
     if (m->sub_type == SUB_STRIDING) {
@@ -706,7 +820,7 @@ static void relu_rows(float *x, size_t n) { for (size_t i = 0; i < n; i++) x[i] 
 /* FastConformer dw_striding: conv0 (1->C, 3x3 s2) + ReLU, then twice [depthwise 3x3 s2, pointwise C->C, ReLU], then
  * Linear(F3*C -> d). Chunked like subsample(): SUB_CH output frames at a time; the stage-1/2 rows a chunk needs
  * (4n+3 and 2n+1 rows) are recomputed at chunk borders. Rows outside a stage's [0, T_stage) are zero padding. */
-static void subsample_dw(tstt_model *m, const float *mel, int T, float *x, float *a1, float *col, float *a2) {
+static void subsample_dw(const tstt_model *m, tstt_state *st, const float *mel, int T, float *x, float *a1, float *col, float *a2) {
     const int C = m->C, F1 = (NMEL - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
     const int T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1, CH = SUB_CH;
     float *d2 = col, *p2 = col + (size_t)(2 * CH + 1) * F2 * C, *d3 = a2, *p3 = a2 + (size_t)CH * F3 * C;
@@ -714,31 +828,31 @@ static void subsample_dw(tstt_model *m, const float *mel, int T, float *x, float
     for (int t0 = 0; t0 < T3; t0 += CH) {
         const int nt = T3 - t0 < CH ? T3 - t0 : CH, n2 = 2 * nt + 1, r2 = 2 * t0 - 1, r1 = 2 * r2 - 1;
         c0job_t cj = {m, mel, T, T1, r1, a1, 1};
-        tstt_parallel_for(m->ctx.pool, 2 * n2 + 1, 1, 2, conv0_rows, &cj);
+        tstt_parallel_for(st->ctx.pool, 2 * n2 + 1, 1, 2, conv0_rows, &cj);
         for (int i = 0; i < n2; i++) ok2[i] = r2 + i >= 0 && r2 + i < T2;
         dwjob2_t j2 = {m, a1, m->dw_w[0], m->dw_b[0], d2, F1, F2, ok2};
-        tstt_parallel_for(m->ctx.pool, n2, 1, 2, dw2d_rows, &j2);
-        linear(m, &m->pw[0], d2, n2 * F2, p2);
+        tstt_parallel_for(st->ctx.pool, n2, 1, 2, dw2d_rows, &j2);
+        linear(st, &m->pw[0], d2, n2 * F2, p2);
         relu_rows(p2, (size_t)n2 * F2 * C);
         for (int i = 0; i < n2; i++)
             if (!ok2[i]) memset(p2 + (size_t)i * F2 * C, 0, sizeof(float) * (size_t)F2 * C); /* padding stays zero */
         for (int i = 0; i < nt; i++) ok3[i] = 1;
         dwjob2_t j3 = {m, p2, m->dw_w[1], m->dw_b[1], d3, F2, F3, ok3};
-        tstt_parallel_for(m->ctx.pool, nt, 1, 2, dw2d_rows, &j3);
-        linear(m, &m->pw[1], d3, nt * F3, p3);
+        tstt_parallel_for(st->ctx.pool, nt, 1, 2, dw2d_rows, &j3);
+        linear(st, &m->pw[1], d3, nt * F3, p3);
         relu_rows(p3, (size_t)nt * F3 * C);
-        linear(m, &m->sub_out, p3, nt, x + (size_t)t0 * m->d); /* [f][c] rows = permuted sub.out input */
+        linear(st, &m->sub_out, p3, nt, x + (size_t)t0 * m->d); /* [f][c] rows = permuted sub.out input */
     }
 }
-static void subsample(tstt_model *m, const float *mel, int T, float *x, float *a1, float *col, float *a2) {
-    if (m->sub_type == SUB_DW_STRIDING) { subsample_dw(m, mel, T, x, a1, col, a2); return; }
+static void subsample(const tstt_model *m, tstt_state *st, const float *mel, int T, float *x, float *a1, float *col, float *a2) {
+    if (m->sub_type == SUB_DW_STRIDING) { subsample_dw(m, st, mel, T, x, a1, col, a2); return; }
     const int C = m->d, F0 = NMEL, F1 = (F0 - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1;
     const int T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1;
     const int KC = 9 * C, CH = SUB_CH;
     for (int t0 = 0; t0 < T2; t0 += CH) {
         const int nt = T2 - t0 < CH ? T2 - t0 : CH, r0 = 2 * t0 - 1; /* first conv0 row this chunk needs */
         c0job_t cj = {m, mel, T, T1, r0, a1, 0};
-        tstt_parallel_for(m->ctx.pool, 2 * nt + 1, 1, 2, conv0_rows, &cj);
+        tstt_parallel_for(st->ctx.pool, 2 * nt + 1, 1, 2, conv0_rows, &cj);
         for (int t = 0; t < nt; t++)
             for (int f = 0; f < F2; f++) {
                 float *rw = col + ((size_t)t * F2 + f) * KC;
@@ -750,24 +864,30 @@ static void subsample(tstt_model *m, const float *mel, int T, float *x, float *a
                         else memcpy(dst, a1 + ((size_t)(ti - r0) * F1 + fi) * C, sizeof(float) * C);
                     }
             }
-        linear(m, &m->c2, col, nt * F2, a2);
+        linear(st, &m->c2, col, nt * F2, a2);
         for (size_t i = 0; i < (size_t)nt * F2 * C; i++) a2[i] = a2[i] > 0.f ? a2[i] : 0.f;
-        linear(m, &m->sub_out, a2, nt, x + (size_t)t0 * m->d); /* [f][c] rows = permuted sub.out input; xscale folded */
+        linear(st, &m->sub_out, a2, nt, x + (size_t)t0 * m->d); /* [f][c] rows = permuted sub.out input; xscale folded */
     }
 }
 
-/* rows: positions T-1 ... -(T-1); interleaved sin/cos as NeMo RelPositionalEncoding (float32 math like torch) */
+/* rows: positions T-1 ... -(T-1); interleaved sin/cos as NeMo RelPositionalEncoding (float32 math like torch).
+ * Hoists expf(i * c) across all rows in [r0, r1) in 64-entry stack tiles (256 B) instead of recomputing per row. */
 typedef struct { int T, d; float *pe; } pe_t;
 static void rel_pos_rows(void *a, int r0, int r1) {
     const pe_t *e = (const pe_t *)a;
     const int T = e->T, d = e->d;
     const float c = -(float)(log(10000.0) / d);
-    for (int r = r0; r < r1; r++) {
-        float pos = (float)(T - 1 - r);
-        for (int i = 0; i < d; i += 2) {
-            float div = expf((float)i * c);
-            e->pe[(size_t)r * d + i] = sinf(pos * div);
-            e->pe[(size_t)r * d + i + 1] = cosf(pos * div);
+    float div[64];
+    for (int i0 = 0; i0 < d; i0 += 128) {
+        const int ni = (d - i0 < 128 ? d - i0 : 128) / 2;
+        for (int j = 0; j < ni; j++) div[j] = expf((float)(i0 + 2 * j) * c);
+        for (int r = r0; r < r1; r++) {
+            const float pos = (float)(T - 1 - r);
+            float *row = e->pe + (size_t)r * d + i0;
+            for (int j = 0; j < ni; j++) {
+                row[2 * j] = sinf(pos * div[j]);
+                row[2 * j + 1] = cosf(pos * div[j]);
+            }
         }
     }
 }
@@ -878,44 +998,42 @@ static void head_block(const tstt_model *m, tstt_ctx *c, const work_t *w, const 
     if (err) c->err = 1;
 }
 
-typedef struct { tstt_model *m; const layer_t *l; const work_t *w; int T, nblk; } attjob_t;
+typedef struct { const tstt_model *m; tstt_state *st; const layer_t *l; const work_t *w; int T, nblk; } attjob_t;
 
 #ifndef POS_CACHE_BYTES
 #define POS_CACHE_BYTES (16u << 20) /* position-row cache limit: T up to ~800 frames (64 s) for the 110M model */
 #endif
-/* (Re)build the position-row cache for offsets up to T-1 from this utterance's w->pe: per layer the linear_pos GEMM
- * into w->p, then per head the same pos_prep as the uncached path, into the cache. On allocation failure the cache is
- * left empty (pc_T = 0) and the utterance computes its rows as before. */
-typedef struct { tstt_model *m; const work_t *w; int P, li; } pcjob_t;
+typedef struct { const tstt_model *m; tstt_state *st; const work_t *w; int P, li; } pcjob_t;
 static void pc_head(void *a, int hd, int th) {
     const pcjob_t *j = (const pcjob_t *)a;
     const tstt_model *m = j->m;
+    tstt_state *st = j->st;
     const int kw = j->w->kw;
     const size_t row = ((size_t)j->li * m->H + hd) * j->P;
     (void)th;
-    pos_prep(m, j->w->p, j->P, hd, kw, j->w->hb[m->nthreads > 1 ? hd : 0].hp, m->pc_q + row * kw, m->pc_s + row,
-             m->pc_sum ? m->pc_sum + row : NULL);
+    pos_prep(m, j->w->p, j->P, hd, kw, j->w->hb[st->nthreads > 1 ? hd : 0].hp, st->pc_q + row * kw, st->pc_s + row,
+             st->pc_sum ? st->pc_sum + row : NULL);
 }
-static void pos_cache_build(tstt_model *m, const work_t *w, int T) {
+static void pos_cache_build(const tstt_model *m, tstt_state *st, const work_t *w, int T) {
     const int H = m->H, P = 2 * T - 1, kw = w->kw;
     const size_t rows = (size_t)m->n_layers * H * P;
-    free(m->pc_q); free(m->pc_s); free(m->pc_sum);
-    m->pc_T = 0, m->pc_bytes = 0;
-    m->pc_q = (int8_t *)malloc(rows * kw);
-    m->pc_s = (float *)malloc(rows * sizeof(float));
-    m->pc_sum = m->k->gemm_q8u ? (int32_t *)malloc(rows * sizeof(int32_t)) : NULL;
-    if (!m->pc_q || !m->pc_s || (m->k->gemm_q8u && !m->pc_sum)) {
-        free(m->pc_q); free(m->pc_s); free(m->pc_sum);
-        m->pc_q = NULL, m->pc_s = NULL, m->pc_sum = NULL;
+    free(st->pc_q); free(st->pc_s); free(st->pc_sum);
+    st->pc_T = 0, st->pc_bytes = 0;
+    st->pc_q = (int8_t *)malloc(rows * kw);
+    st->pc_s = (float *)malloc(rows * sizeof(float));
+    st->pc_sum = m->k->gemm_q8u ? (int32_t *)malloc(rows * sizeof(int32_t)) : NULL;
+    if (!st->pc_q || !st->pc_s || (m->k->gemm_q8u && !st->pc_sum)) {
+        free(st->pc_q); free(st->pc_s); free(st->pc_sum);
+        st->pc_q = NULL, st->pc_s = NULL, st->pc_sum = NULL;
         return;
     }
-    for (int li = 0; li < m->n_layers && !m->err; li++) {
-        gemm(m, &m->L[li].pos, NULL, w->pe, P, w->p);
-        pcjob_t j = {m, w, P, li};
-        if (m->nthreads > 1) tstt_pool_run(m->ctx.pool, H, pc_head, &j); /* threads: one headbuf per head */
+    for (int li = 0; li < m->n_layers && !st->err; li++) {
+        gemm(st, &m->L[li].pos, NULL, w->pe, P, w->p);
+        pcjob_t j = {m, st, w, P, li};
+        if (st->nthreads > 1) tstt_pool_run(st->ctx.pool, H, pc_head, &j); /* threads: one headbuf per head */
         else for (int hd = 0; hd < H; hd++) pc_head(&j, hd, 0);
     }
-    if (!m->err) m->pc_T = T, m->pc_bytes = rows * (kw + sizeof(float) + (m->pc_sum ? sizeof(int32_t) : 0));
+    if (!st->err) st->pc_T = T, st->pc_bytes = rows * (kw + sizeof(float) + (st->pc_sum ? sizeof(int32_t) : 0));
 }
 static void prep_task(void *a, int hd, int th) {
     const attjob_t *j = (const attjob_t *)a;
@@ -925,39 +1043,33 @@ static void prep_task(void *a, int hd, int th) {
 static void block_task(void *a, int t, int th) {
     const attjob_t *j = (const attjob_t *)a;
     const int hd = t / j->nblk, i0 = (t % j->nblk) * QB;
-    head_block(j->m, &j->m->tctx[th], j->w, &j->w->hb[hd], &j->w->bb[th], j->T, hd, i0);
+    head_block(j->m, &j->st->tctx[th], j->w, &j->w->hb[hd], &j->w->bb[th], j->T, hd, i0);
 }
 
-/* Relative-position MHSA (Transformer-XL style, as NeMo RelPositionMultiHeadAttention), done per head and per block
- * of QB query rows with GEMMs:  S = (q+u) K^T,  B = (q+v) P^T over the band of position rows the block needs,
- * score[i][j] = S[i][j] + B[i][j + T-1-i]  (this is NeMo's rel_shift), softmax, then A V.
- * With m->attn_q8 the three products run on the int8 kernel: keys and position rows are quantized per row (dk zero-
- * padded to a multiple of 16), V^T per row, queries and probabilities per row by tstt_gemm.
- * Threads: all heads are prepared in parallel, then the (head, query block) pairs run as independent tasks, each
- * with its own scratch and context; every block is computed identically whatever thread runs it. */
-static void attention(tstt_model *m, const layer_t *l, const float *h, const float *pe, int T, work_t *w, float *out, float *x) {
+static void attention(const tstt_model *m, tstt_state *st, const layer_t *l, const float *h, const float *pe, int T, work_t *w,
+                      float *out, float *x) {
     const int H = m->H, P = 2 * T - 1, nblk = (T + QB - 1) / QB;
     { /* q (1/sqrt(dk) folded into q, u, v_bias), k, v: h quantized once, one parallel job */
         const mat_t *W[3] = {&l->q.w, &l->k.w, &l->v.w};
         const float *b[3] = {l->q.b, l->k.b, l->v.b};
         float *Y[3] = {w->q, w->k, w->v};
-        if (tstt_gemm_multi(&m->ctx, 3, W, b, h, T, Y)) m->err = 1;
+        if (tstt_gemm_multi(&st->ctx, 3, W, b, h, T, Y)) st->err = 1;
     }
-    if (!w->pcq) gemm(m, &l->pos, NULL, pe, P, w->p);
-    if (m->nthreads > 1) {
-        attjob_t j = {m, l, w, T, nblk};
-        tstt_pool_run(m->ctx.pool, H, prep_task, &j);
-        tstt_pool_run(m->ctx.pool, H * nblk, block_task, &j);
-        for (int i = 0; i < m->nthreads; i++)
-            if (m->tctx[i].err) { m->err = 1; m->tctx[i].err = 0; }
+    if (!w->pcq) gemm(st, &l->pos, NULL, pe, P, w->p);
+    if (st->nthreads > 1) {
+        attjob_t j = {m, st, l, w, T, nblk};
+        tstt_pool_run(st->ctx.pool, H, prep_task, &j);
+        tstt_pool_run(st->ctx.pool, H * nblk, block_task, &j);
+        for (int i = 0; i < st->nthreads; i++)
+            if (st->tctx[i].err) { st->err = 1; st->tctx[i].err = 0; }
     } else {
         for (int hd = 0; hd < H; hd++) {
             head_prep(m, l, w, T, hd, &w->hb[0]);
-            for (int b = 0; b < nblk; b++) head_block(m, &m->ctx, w, &w->hb[0], &w->bb[0], T, hd, b * QB);
+            for (int b = 0; b < nblk; b++) head_block(m, &st->ctx, w, &w->hb[0], &w->bb[0], T, hd, b * QB);
         }
-        if (m->ctx.err) { m->err = 1; m->ctx.err = 0; }
+        if (st->ctx.err) { st->err = 1; st->ctx.err = 0; }
     }
-    linear_add(m, &l->o, w->att, NULL, T, out, x); /* x += output projection */
+    linear_add(st, &l->o, w->att, NULL, T, out, x); /* x += output projection */
 }
 
 typedef struct { const tstt_model *m; const layer_t *l; const float *x; float *o; int T; qbuf_t *q; int u8; } dwjob_t;
@@ -973,41 +1085,45 @@ static void dw_rows(void *a, int t0, int t1) {
     (j->u8 ? j->m->k->quantize_rows_u8 : j->m->k->quantize_rows)(o, t1 - t0, d, j->q->xq + (size_t)t0 * d, j->q->xs + t0);
 }
 
-static void conv_module(tstt_model *m, const layer_t *l, const float *h, int T, work_t *w, float *out, float *x) {
+static void conv_module(const tstt_model *m, tstt_state *st, const layer_t *l, const float *h, int T, work_t *w, float *out,
+                        float *x) {
     const int d = m->d;
-    linear(m, &l->pw1, h, T, w->big);                              /* [T][2d] */
+    linear(st, &l->pw1, h, T, w->big);                               /* [T][2d] */
     ew_t e = {m, w->big, 0, 0, 0, w->q, d};
-    tstt_parallel_for(m->ctx.pool, T, 1, 4, glu_rows, &e);         /* a * sigmoid(b) over channels */
+    tstt_parallel_for(st->ctx.pool, T, 1, 4, glu_rows, &e);          /* a * sigmoid(b) over channels */
     const int fuse = tstt_gemm_q8(&l->pw2.w);
-    if (fuse && tstt_qbuf_reserve(&m->ctx.qa, T, d)) { m->err = 1; return; }
-    dwjob_t dj = {m, l, w->q, w->k, T, fuse ? &m->ctx.qa : NULL, tstt_gemm_u8(&m->ctx, &l->pw2.w)};
-    tstt_parallel_for(m->ctx.pool, T, 1, 4, dw_rows, &dj);         /* depthwise conv (BatchNorm folded) [+ SiLU, quantize] */
-    if (!fuse) silu_par(m, w->k, T * d);
-    linear_add(m, &l->pw2, w->k, fuse ? &m->ctx.qa : NULL, T, out, x); /* x += pw2 */
+    if (fuse && tstt_qbuf_reserve(&st->ctx.qa, T, d)) { st->err = 1; return; }
+    dwjob_t dj = {m, l, w->q, w->k, T, fuse ? &st->ctx.qa : NULL, tstt_gemm_u8(&st->ctx, &l->pw2.w)};
+    tstt_parallel_for(st->ctx.pool, T, 1, 4, dw_rows, &dj);          /* depthwise conv (BatchNorm folded) [+ SiLU, quantize] */
+    if (!fuse) silu_par(m, st, w->k, T * d);
+    linear_add(st, &l->pw2, w->k, fuse ? &st->ctx.qa : NULL, T, out, x); /* x += pw2 */
 }
 
 /* macaron FFN: x += linear2(silu(linear1(h))) (0.5 folded into linear2). Fused: linear1, SiLU and linear2's input
  * quantization strip by strip, so the [T][dff] hidden activation stays in cache. */
-static void ffn(tstt_model *m, const lin_t *l1, const lin_t *l2, const float *h, int T, work_t *w, float *x) {
+static void ffn(const tstt_model *m, tstt_state *st, const lin_t *l1, const lin_t *l2, const float *h, int T, work_t *w,
+                float *x) {
     if (w->fuse) {
-        if (tstt_gemm_silu_quant(&m->ctx, &l1->w, l1->b, h, T, tstt_gemm_u8(&m->ctx, &l2->w), &m->ctx.qa, w->strip, FROWS)) m->err = 1;
-        linear_add(m, l2, NULL, &m->ctx.qa, T, w->tmp, x);
+        if (tstt_gemm_silu_quant(&st->ctx, &l1->w, l1->b, h, T, tstt_gemm_u8(&st->ctx, &l2->w), &st->ctx.qa, w->strip, FROWS))
+            st->err = 1;
+        linear_add(st, l2, NULL, &st->ctx.qa, T, w->tmp, x);
         return;
     }
-    linear(m, l1, h, T, w->big);
-    silu_par(m, w->big, T * m->dff);
-    linear_add(m, l2, w->big, NULL, T, w->tmp, x);
+    linear(st, l1, h, T, w->big);
+    silu_par(m, st, w->big, T * m->dff);
+    linear_add(st, l2, w->big, NULL, T, w->tmp, x);
 }
 
-static void norm(tstt_model *m, const ln_t *ln, float *x, int T, int d, float *out) {
+static void norm(const tstt_model *m, tstt_state *st, const ln_t *ln, float *x, int T, int d, float *out) {
     ew_t e = {m, x, 0, ln->g, ln->b, out, d};
-    tstt_parallel_for(m->ctx.pool, T, 1, 8, ln_rows, &e);
+    tstt_parallel_for(st->ctx.pool, T, 1, 8, ln_rows, &e);
 }
 
-typedef struct { const tstt_model *m; const float *audio; int L; float *mel; } meljob_t;
-static void mel_rows(void *a, int t0, int t1) {
+typedef struct { const tstt_model *m; const float *audio; int L, Tm, chunk; float *mel, *scr; } meljob_t;
+static void mel_task(void *a, int task, int th) {
     const meljob_t *j = (const meljob_t *)a;
-    tstt_mel_range(j->m->window, j->m->fb, j->audio, j->L, t0, t1, j->mel);
+    const int t0 = task * j->chunk, t1 = t0 + j->chunk < j->Tm ? t0 + j->chunk : j->Tm;
+    tstt_mel_range_s(j->m->window, j->m->fb, j->audio, j->L, t0, t1, j->mel, j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS);
 }
 
 /* ------------------------------------------------------------------ decoding */
@@ -1021,46 +1137,39 @@ static void put_piece(const char *pc, char *out, size_t out_cap, size_t *n) {
     }
 }
 
-/* CTC greedy: argmax per frame, collapse repeats, drop blanks (index V - 1). */
-static size_t ctc_greedy(const tstt_model *m, const float *logits, int T, char *out, size_t out_cap) {
+/* CTC greedy step: argmax per frame, collapse repeats, drop blanks (index V - 1). */
+static void ctc_greedy_step(const tstt_model *m, const float *logits, int T, int *prev, char *out, size_t out_cap, size_t *n) {
     const int V = m->n_vocab + 1;
-    size_t n = 0;
-    int prev = -1;
+    int p = *prev;
     for (int t = 0; t < T; t++) {
         const float *r = logits + (size_t)t * V;
         int best = 0;
         for (int c = 1; c < V; c++) if (r[c] > r[best]) best = c;
-        if (best != prev && best != V - 1) put_piece(m->vocab[best], out, out_cap, &n);
-        prev = best;
+        if (best != p && best != V - 1) put_piece(m->vocab[best], out, out_cap, n);
+        p = best;
     }
-    return n;
+    *prev = p;
 }
 
+#define CTC_STRIP 16
+
+#ifndef TSTT_NO_TDT
 #ifdef TDT_STATS
 static long nb, nrows, nused;
 static void tdt_stats(void) { fprintf(stderr, "[tdt] batches %ld rows %ld used %ld\n", nb, nrows, nused); }
 #endif
 #ifndef TDT_B
-/* joint rows evaluated per t_out GEMM with threads (frames t .. t+TDT_B-1 under one prediction state). Speed set, 265K:
- * at 1 thread the extra rows cost more than the saved GEMM calls (TDT time +6% at B=2, +9% at B=4), so 1 thread uses
- * B = 1; at 8 threads B=4 cuts TDT time ~12% (the 4-row GEMM is split across the pool). Same transcript for any B. */
 #define TDT_B 4
 #endif
-/* Floats of TDT decoder scratch: h, c [H], gates [4H], pred projection P [J], joint hidden z [TDT_B][J], joint
- * outputs [TDT_B][V+1+n_dur]. */
 static size_t tdt_scratch(const tstt_model *m) {
     return m->tdt ? (size_t)6 * m->tH + (1 + TDT_B) * (size_t)m->tJ + (size_t)TDT_B * (m->n_vocab + 1 + m->n_dur) : 0;
 }
-
 static float sigmoidf(float x) { return 1.f / (1.f + expf(-x)); }
 
-/* One step of the prediction network from previous token k (k = V, the blank/padding row: start of sequence, whose
- * input is a zero vector): gates = gx[k] + W_hh h (PyTorch order i, f, g, o), update c and h in place, then the
- * joint's projection P = W_pred h + b, which changes only when a token is emitted. */
-static void tdt_predict(tstt_model *m, int k, float *h, float *c, float *gates, float *P) {
+static void tdt_predict(const tstt_model *m, tstt_state *st, int k, float *h, float *c, float *gates, float *P) {
     const int H = m->tH, K4 = 4 * H;
     const mat_t *g = &m->t_gx;
-    gemm(m, &m->t_whh, NULL, h, 1, gates);
+    gemm(st, &m->t_whh, NULL, h, 1, gates);
     if (g->f) {
         const float *r = g->f + (size_t)k * K4;
         for (int i = 0; i < K4; i++) gates[i] += r[i];
@@ -1079,38 +1188,30 @@ static void tdt_predict(tstt_model *m, int k, float *h, float *c, float *gates, 
         c[j] = fg * c[j] + ig * gg;
         h[j] = og * tanhf(c[j]);
     }
-    linear(m, &m->t_pred, h, 1, P);
+    linear(st, &m->t_pred, h, 1, P);
 }
 
-/* Greedy TDT decoding, as NeMo's GreedyTDTInfer / label-looping greedy_batch (blank = V = n_vocab): at frame t the
- * joint relu(E[t] + P) -> token logits [0, V] and duration logits; argmax of each. A blank moves on by its duration (at
- * least 1) and leaves the prediction network alone; a token is emitted, advances the prediction network, and moves on
- * by its duration; after max_symbols tokens of duration 0 on one frame, time moves on by 1. E = joint encoder
- * projection of all frames ([T][J], computed here as one GEMM). */
-static size_t tdt_greedy(tstt_model *m, const float *x, int T, float *E, float *scr, char *out, size_t out_cap) {
+static size_t tdt_greedy(const tstt_model *m, tstt_state *st, const float *x, int T, float *E, float *scr, char *out,
+                         size_t out_cap) {
     const int H = m->tH, J = m->tJ, V = m->n_vocab, nd = m->n_dur, NO = V + 1 + nd;
     float *h = scr, *c = h + H, *gates = c + H, *P = gates + 4 * H, *z = P + J, *lg = z + (size_t)TDT_B * J;
-    linear(m, &m->t_enc, x, T, E);
+    linear(st, &m->t_enc, x, T, E);
     dump(m, "joint_enc", E, (size_t)T * J);
 #ifdef TDT_STATS
     static int reg; if (!reg) { reg = 1; atexit(tdt_stats); }
 #endif
     memset(h, 0, sizeof(float) * 2 * H);
-    tdt_predict(m, V, h, c, gates, P);
+    tdt_predict(m, st, V, h, c, gates, P);
     size_t n = 0;
     int t = 0, nsym = 0;
-    /* The prediction state P changes only when a token is emitted, and a blank only moves t forward. So the joint
-     * of frames t .. t+B-1 under the current P is evaluated as one B-row GEMM (each row is computed exactly as the
-     * single-row GEMM would: row-count invariance), and the greedy walk below consumes rows while it stays inside
-     * the batch with no emission. Same decisions, same transcript as one frame at a time. */
-    while (t < T && !m->err) {
-        const int Bmax = m->nthreads > 1 ? TDT_B : 1, B = T - t < Bmax ? T - t : Bmax;
+    while (t < T && !st->err) {
+        const int Bmax = st->nthreads > 1 ? TDT_B : 1, B = T - t < Bmax ? T - t : Bmax;
         for (int b = 0; b < B; b++) {
             const float *e = E + (size_t)(t + b) * J;
             float *zb = z + (size_t)b * J;
             for (int j = 0; j < J; j++) { const float v = e[j] + P[j]; zb[j] = v > 0.f ? v : 0.f; }
         }
-        linear(m, &m->t_out, z, B, lg);
+        linear(st, &m->t_out, z, B, lg);
 #ifdef TDT_STATS
         nb++; nrows += B;
 #endif
@@ -1126,7 +1227,7 @@ static size_t tdt_greedy(tstt_model *m, const float *x, int T, float *E, float *
             const int dur = m->dur[di];
             if (k == V) { t += dur > 0 ? dur : 1; nsym = 0; continue; }
             put_piece(m->vocab[k], out, out_cap, &n);
-            tdt_predict(m, k, h, c, gates, P);
+            tdt_predict(m, st, k, h, c, gates, P);
             if (dur > 0) { t += dur; nsym = 0; }
             else if (++nsym >= m->max_sym) { t += 1; nsym = 0; }
             break; /* P changed: the rest of the batch is stale */
@@ -1134,118 +1235,173 @@ static size_t tdt_greedy(tstt_model *m, const float *x, int T, float *E, float *
     }
     return n;
 }
+#else
+static size_t tdt_scratch(const tstt_model *m) { (void)m; return 0; }
+#endif
 
-/* carve n floats (64-byte aligned) from the arena */
+/* carve n bytes (64-byte aligned) from the arena */
 static void *carve(uint8_t **p, size_t bytes) {
     void *r = *p;
     *p += (bytes + 63) & ~(size_t)63;
     return r;
 }
 
-int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap) {
+typedef struct {
+    int Tm, T, NH, NT, Tp, kw, fuse, pc_on, pc_hit;
+    size_t Td, P, Pp, big, ssz[3], common[8], head[14], blk[4], stripsz, xsz, tsz, total;
+} layout_t;
+
+static int calc_layout(const tstt_model *m, int n_samples, int nthreads, int pc_T, int want_dump, layout_t *lo) {
+    const int Tm = tstt_mel_frames(n_samples);
+    if (Tm < 4) return 0;
+    const int T = sub_frames(m, Tm), d = m->d, H = m->H, dk = d / H, V = m->n_vocab + 1;
+    const int64_t wide = (int64_t)(m->dff > V ? m->dff : V) > 2 * d ? (m->dff > V ? m->dff : V) : 2 * d;
+    if ((int64_t)T * wide > INT32_MAX || (int64_t)(2 * T) * d > INT32_MAX || (int64_t)Tm * NMEL > INT32_MAX) return -1;
+    const int NT = nthreads > 1 ? nthreads : 1, NH = NT > 1 ? H : 1;
+    const size_t Td = (size_t)T * d, P = (size_t)2 * T - 1, F = sizeof(float);
+    const int Tp = m->attn_q8 ? (T + 15) & ~15 : (T + 3) & ~3;
+    const int kw = m->attn_q8 ? (dk + 15) & ~15 : dk;
+    const int fuse = m->ffn_fused && (NT == 1 || (size_t)m->dff * d <= FFN_FUSE_MAX_W);
+    /* big: mel features, FFN hidden (unless fused), conv pw1 [T][2d], TDT joint enc [T][tJ], or CTC logits
+     * (strip-CTC uses only min(T, CTC_STRIP) x V unless dumping full logits). */
+    const int enc_wide = fuse ? 2 * d : m->dff;
+    size_t big = (size_t)T * (size_t)enc_wide * F;
+    const size_t melsz = (size_t)Tm * NMEL * F;
+    if (melsz > big) big = melsz;
+    if (m->tdt) {
+        const size_t ej = (size_t)T * (size_t)m->tJ * F;
+        if (ej > big) big = ej;
+    } else {
+        const size_t ctc_rows = want_dump ? (size_t)T : (size_t)(T < CTC_STRIP ? T : CTC_STRIP);
+        const size_t ctcsz = ctc_rows * (size_t)V * F;
+        if (ctcsz > big) big = ctcsz;
+    }
+#define AL(n) (((size_t)(n) + 63) & ~(size_t)63)
+    const uint64_t pc_need = (uint64_t)m->n_layers * (uint64_t)H * (uint64_t)P *
+                             (uint64_t)((size_t)kw + sizeof(float) + (m->k->gemm_q8u ? sizeof(int32_t) : 0));
+    const int pc_on = POS_CACHE_BYTES > 0 && m->attn_q8 && !(m->flags & TSTT_FLAG_NO_POS_CACHE) &&
+                      pc_need <= (uint64_t)POS_CACHE_BYTES;
+    const int pc_hit = pc_on && T <= pc_T;
+    const size_t Pp = pc_hit ? 0 : P;
+    const int q8 = m->attn_q8, q8u = q8 && m->k->gemm_q8u != NULL;
+    const size_t common[8] = {Td * F, Td * F, Td * F, Td * F, Pp * d * F, Td * F, Td * F, Pp * d * F};
+    const size_t head[14] = {
+        (size_t)T * kw * F, (size_t)T * kw * F, (size_t)T * kw * F, (size_t)dk * Tp * F, Pp * kw * F,
+        q8 ? (size_t)T * kw : 0, q8 ? Pp * kw : 0, q8 ? (size_t)dk * Tp : 0,
+        q8 ? (size_t)T * F : 0, q8 ? Pp * F : 0, q8 ? (size_t)dk * F : 0,
+        q8u ? (size_t)T * F : 0, q8u ? Pp * F : 0, q8u ? (size_t)dk * F : 0
+    };
+    const size_t blk[4] = {(size_t)QB * Tp * F, (size_t)QB * (Tp + QB) * F, (size_t)QB * Tp * F, (size_t)QB * (size_t)dk * F};
+    const size_t stripsz = fuse ? (size_t)FROWS * m->dff * F : 0;
+    size_t ssz[3], work = AL(sizeof(headbuf_t) * NH) + AL(sizeof(blockbuf_t) * NT) + AL(sizeof(float *) * NT) + AL(stripsz) * NT,
+           sub = 0, hsz = 0, bsz = 0;
+    sub_scratch(m, ssz);
+    for (int i = 0; i < 8; i++) work += AL(common[i]);
+    for (int i = 0; i < 14; i++) hsz += AL(head[i]);
+    for (int i = 0; i < 4; i++) bsz += AL(blk[i]);
+    work += hsz * NH + bsz * NT;
+    for (int i = 0; i < 3; i++) sub += AL(ssz[i]);
+    const size_t melscr = AL((size_t)NT * TSTT_MEL_SCRATCH_FLOATS * F);
+    size_t region = work > sub ? work : sub;
+    if (melscr > region) region = melscr;
+    const size_t xsz = AL(Td * F), tsz = AL(tdt_scratch(m) * F);
+    const uint64_t total = (uint64_t)AL(big) + xsz + tsz + region;
+#undef AL
+    if (total > (uint64_t)SIZE_MAX / 2) return -1;
+    lo->Tm = Tm; lo->T = T; lo->NH = NH; lo->NT = NT; lo->Tp = Tp; lo->kw = kw; lo->fuse = fuse;
+    lo->pc_on = pc_on; lo->pc_hit = pc_hit; lo->Td = Td; lo->P = P; lo->Pp = Pp; lo->big = big;
+    memcpy(lo->ssz, ssz, sizeof ssz); memcpy(lo->common, common, sizeof common);
+    memcpy(lo->head, head, sizeof head); memcpy(lo->blk, blk, sizeof blk);
+    lo->stripsz = stripsz; lo->xsz = xsz; lo->tsz = tsz; lo->total = (size_t)total;
+    return 1;
+}
+
+size_t tstt_state_arena_bytes(const tstt_model *m, int n_samples, int threads) {
+    if (!m || n_samples <= 0 || n_samples > TSTT_MAX_SAMPLES) return 0;
+    layout_t lo;
+    return calc_layout(m, n_samples, threads < 1 ? 1 : threads, 0, 0, &lo) == 1 ? lo.total : 0;
+}
+
+int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples, char *out, size_t out_cap) {
     if (out && out_cap) out[0] = 0;
-    if (!m || n_samples < 0 || n_samples > TSTT_MAX_SAMPLES || (!audio && n_samples > 0) || (!out && out_cap)) return -1;
+    if (!m || !st || st->m != m || n_samples < 0 || n_samples > TSTT_MAX_SAMPLES || (!audio && n_samples > 0) ||
+        (!out && out_cap))
+        return -1;
     for (int i = 0; i < n_samples; i++)
         if (!isfinite(audio[i])) return -1;
 #ifdef TSTT_PROFILE
     static int reg = 0; if (!reg) { atexit(prof_dump); reg = 1; }
 #endif
-    m->err = 0;
-    const int Tm = tstt_mel_frames(n_samples);
-    if (Tm < 4) return 0; /* < ~30 ms of audio: no output frame */
-    const int T = sub_frames(m, Tm), d = m->d, H = m->H, dk = d / H, V = m->n_vocab + 1;
-    { /* element counts handed to the kernels are int: refuse sizes that would overflow (possible only with an
-         unusually large but valid model plus long audio) */
-        const int64_t wide = (int64_t)(m->dff > V ? m->dff : V) > 2 * d ? (m->dff > V ? m->dff : V) : 2 * d;
-        if ((int64_t)T * wide > INT32_MAX || (int64_t)(2 * T) * d > INT32_MAX || (int64_t)Tm * NMEL > INT32_MAX) return -1;
-    }
-
-    /* One arena per utterance. Peak memory matters (31 MiB total for the int8 model on 35 s), so buffers that are
-     * never live at the same time share space: the mel features live in the CTC-logits / FFN-hidden buffer `big`,
-     * and the subsampling scratch overlays the attention / conv work region. With threads, every head gets its own
-     * attention operands and every thread its own block scratch; with one thread there is one of each. */
-    work_t w;
-    const int NH = m->nthreads > 1 ? H : 1, NT = m->nthreads;
-    const size_t Td = (size_t)T * d, P = (size_t)2 * T - 1;
-    w.Tp = m->attn_q8 ? (T + 15) & ~15 : (T + 3) & ~3; /* int8 AV needs K % 16 */
-    w.kw = m->attn_q8 ? (dk + 15) & ~15 : dk;
-    const size_t Tp = (size_t)w.Tp, kw = (size_t)w.kw, F = sizeof(float);
-    /* FFN hidden (unless fused: strips), conv pw1 output, CTC logits or (TDT) joint encoder projection */
-    w.fuse = m->ffn_fused && (NT == 1 || (size_t)m->dff * d <= FFN_FUSE_MAX_W);
-    const int wide_rows = w.fuse ? (2 * d > V ? 2 * d : V) : (m->dff > V ? m->dff : V);
-    size_t big = (size_t)T * (wide_rows > m->tJ ? wide_rows : m->tJ) * F, melsz = (size_t)Tm * NMEL * F;
-    if (melsz > big) big = melsz;
-#define AL(n) (((size_t)(n) + 63) & ~(size_t)63)
-    /* position rows: from the model's cache (pc_hit: no per-utterance position buffers), or computed (and cached if
-     * pc_on: this utterance builds the cache from them) */
-    const int pc_on = m->attn_q8 && !(m->flags & TSTT_FLAG_NO_POS_CACHE) &&
-                      (double)m->n_layers * H * (double)P * (kw + 2 * sizeof(float)) <= POS_CACHE_BYTES;
-    const int pc_hit = pc_on && T <= m->pc_T;
-    const size_t Pp = pc_hit ? 0 : P;
-    const size_t common[] = {Td * F, Td * F, Td * F, Td * F, Pp * d * F, Td * F, Td * F, Pp * d * F};
-    const size_t head[] = {T * kw * F, T * kw * F, T * kw * F, dk * Tp * F, Pp * kw * F, T * kw, Pp * kw, dk * Tp,
-                           T * F, Pp * F, (size_t)dk * F, T * F, Pp * F, (size_t)dk * F}; /* F == sizeof(int32_t) */
-    const size_t blk[] = {QB * Tp * F, QB * (Tp + QB) * F, QB * Tp * F, QB * (size_t)dk * F};
-    const size_t stripsz = w.fuse ? (size_t)FROWS * m->dff * F : 0;
-    size_t ssz[3], work = AL(sizeof(headbuf_t) * NH) + AL(sizeof(blockbuf_t) * NT) + AL(sizeof(float *) * NT) + AL(stripsz) * NT,
-           sub = 0, hsz = 0, bsz = 0;
-    sub_scratch(m, ssz);
-    for (size_t i = 0; i < sizeof common / sizeof common[0]; i++) work += AL(common[i]);
-    for (size_t i = 0; i < sizeof head / sizeof head[0]; i++) hsz += AL(head[i]);
-    for (size_t i = 0; i < sizeof blk / sizeof blk[0]; i++) bsz += AL(blk[i]);
-    work += hsz * NH + bsz * NT;
-    for (int i = 0; i < 3; i++) sub += AL(ssz[i]);
-    const size_t region = work > sub ? work : sub, xsz = AL(Td * F), tsz = AL(tdt_scratch(m) * F);
-    const uint64_t total = (uint64_t)AL(big) + xsz + tsz + region;
-#undef AL
-    if (total > (uint64_t)SIZE_MAX / 2) return -1; /* 32-bit targets */
-    if ((size_t)total > m->arena_cap) { /* one arena per model, reused: no page faults / munmap per utterance */
-        free(m->arena);
-        m->arena_cap = 0;
-        if (!(m->arena = (uint8_t *)malloc((size_t)total))) return -1;
-        m->arena_cap = (size_t)total;
-    }
-    uint8_t *arena = m->arena;
-#ifdef TSTT_POISON_ARENA /* debug: stale data must never be read (this build must give bit-identical transcripts and dumps) */
-    memset(arena, 0xff, (size_t)total);
+    st->err = 0;
+#ifdef TSTT_NO_STDIO
+    const int want_dump = 0;
+#else
+    const int want_dump = m->dump_dir[0] != 0;
 #endif
+    layout_t lo;
+    const int lr = calc_layout(m, n_samples, st->nthreads, st->pc_T, want_dump, &lo);
+    if (lr <= 0) return lr;
+    if (lo.total > st->arena_cap) {
+        if (st->arena_ext) return -1; /* caller-provided fixed arena is too small */
+        free(st->arena);
+        st->arena_cap = 0;
+        if (!(st->arena = (uint8_t *)malloc(lo.total))) return -1;
+        st->arena_cap = lo.total;
+    }
+    uint8_t *arena = st->arena;
+#ifdef TSTT_POISON_ARENA
+    memset(arena, 0xff, lo.total);
+#endif
+    const int T = lo.T, d = m->d, H = m->H, V = m->n_vocab + 1, NH = lo.NH, NT = lo.NT;
+    const size_t Td = lo.Td, P = lo.P, F = sizeof(float);
+    work_t w;
+    w.Tp = lo.Tp; w.kw = lo.kw; w.fuse = lo.fuse;
     uint8_t *ap = arena;
-    w.big = (float *)carve(&ap, big);
+    w.big = (float *)carve(&ap, lo.big);
     float *x = (float *)carve(&ap, Td * F);
-    float *tscr = (float *)carve(&ap, tsz);
+    float *tscr = (float *)carve(&ap, lo.tsz);
+    (void)tscr;
     uint8_t *const r0 = ap;
 
     PB(0);
     float *mel = w.big;
     {
-        meljob_t mj = {m, audio, n_samples, mel};
-        tstt_parallel_for(m->ctx.pool, Tm, 1, 64, mel_rows, &mj);
-        tstt_mel_normalize(mel, Tm);
+        float *mscr = (float *)carve(&ap, (size_t)NT * TSTT_MEL_SCRATCH_FLOATS * F);
+        const int grain = 64;
+        int ntasks = (lo.Tm + grain - 1) / grain;
+        if (NT < 2 || lo.Tm < 2 * grain) ntasks = 1;
+        else if (ntasks > 4 * NT) ntasks = 4 * NT;
+        const int chunk = (lo.Tm + ntasks - 1) / ntasks;
+        meljob_t mj = {m, audio, n_samples, lo.Tm, chunk, mel, mscr};
+        tstt_pool_run(st->ctx.pool, (lo.Tm + chunk - 1) / chunk, mel_task, &mj);
+        tstt_mel_normalize(mel, lo.Tm);
     }
     PE(0);
-    dump(m, "mel", mel, (size_t)Tm * NMEL);
+    dump(m, "mel", mel, (size_t)lo.Tm * NMEL);
+
+    ap = r0; /* subsampling scratch overlays mel scratch */
     PB(1);
     {
-        float *a1 = (float *)carve(&ap, ssz[0]), *col = (float *)carve(&ap, ssz[1]), *a2 = (float *)carve(&ap, ssz[2]);
-        subsample(m, mel, Tm, x, a1, col, a2);
+        float *a1 = (float *)carve(&ap, lo.ssz[0]), *col = (float *)carve(&ap, lo.ssz[1]), *a2 = (float *)carve(&ap, lo.ssz[2]);
+        subsample(m, st, mel, lo.Tm, x, a1, col, a2);
     }
     PE(1);
     dump(m, "sub", x, Td);
 
-    ap = r0; /* the work buffers reuse the subsampling scratch */
+    ap = r0; /* encoder work buffers reuse the subsampling scratch */
     int si = 0;
-#define C(type) (type *)carve(&ap, common[si++])
+#define C(type) (type *)carve(&ap, lo.common[si++])
     w.h = C(float); w.q = C(float); w.k = C(float); w.v = C(float); w.p = C(float); w.att = C(float);
     w.tmp = C(float); w.pe = C(float);
 #undef C
     w.hb = (headbuf_t *)carve(&ap, sizeof(headbuf_t) * NH);
     w.bb = (blockbuf_t *)carve(&ap, sizeof(blockbuf_t) * NT);
     w.strip = (float **)carve(&ap, sizeof(float *) * NT);
-    for (int i = 0; i < NT; i++) w.strip[i] = (float *)carve(&ap, stripsz);
+    for (int i = 0; i < NT; i++) w.strip[i] = (float *)carve(&ap, lo.stripsz);
     for (int i = 0; i < NH; i++) {
         headbuf_t *hb = &w.hb[i];
         si = 0;
-#define C(type) (type *)carve(&ap, head[si++])
+#define C(type) (type *)carve(&ap, lo.head[si++])
         hb->hu = C(float); hb->hv = C(float); hb->hk = C(float); hb->hvt = C(float); hb->hp = C(float);
         hb->kq = C(int8_t); hb->pq = C(int8_t); hb->vq = C(int8_t); hb->ksc = C(float); hb->psc = C(float); hb->vsc = C(float);
         hb->ksum = C(int32_t); hb->psum = C(int32_t); hb->vsum = C(int32_t);
@@ -1254,61 +1410,209 @@ int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out,
     for (int i = 0; i < NT; i++) {
         blockbuf_t *bb = &w.bb[i];
         si = 0;
-#define C(type) (type *)carve(&ap, blk[si++])
+#define C(type) (type *)carve(&ap, lo.blk[si++])
         bb->S = C(float); bb->B = C(float); bb->A = C(float); bb->O = C(float);
 #undef C
     }
     {
         pe_t pj = {T, d, w.pe};
-        if (!pc_hit) tstt_parallel_for(m->ctx.pool, (int)P, 1, 64, rel_pos_rows, &pj);
+        if (!lo.pc_hit) tstt_parallel_for(st->ctx.pool, (int)P, 1, 64, rel_pos_rows, &pj);
     }
-    if (pc_on && !pc_hit) pos_cache_build(m, &w, T);
-    const int pc_ok = pc_on && T <= m->pc_T, pcP = 2 * m->pc_T - 1;
-    w.pcq = NULL, w.pcs = NULL, w.pcsum = NULL, w.pco = m->pc_T - T, w.pcP = pcP;
+    if (lo.pc_on && !lo.pc_hit) pos_cache_build(m, st, &w, T);
+    const int pc_ok = lo.pc_on && T <= st->pc_T, pcP = 2 * st->pc_T - 1;
+    w.pcq = NULL, w.pcs = NULL, w.pcsum = NULL, w.pco = st->pc_T - T, w.pcP = pcP;
     float *tmp = w.tmp;
     for (int i = 0; i < m->n_layers; i++) {
         const layer_t *l = &m->L[i];
-        /* macaron FFN 1 (0.5 factor folded into linear2) */
-        PB(6); norm(m, &l->ffn_ln[0], x, T, d, w.h); PE(6);
-        PB(2); ffn(m, &l->ffn1[0], &l->ffn2[0], w.h, T, &w, x); PE(2);
-        /* relative-position MHSA */
-        norm(m, &l->att_ln, x, T, d, w.h);
+        PB(6); norm(m, st, &l->ffn_ln[0], x, T, d, w.h); PE(6);
+        PB(2); ffn(m, st, &l->ffn1[0], &l->ffn2[0], w.h, T, &w, x); PE(2);
+        norm(m, st, &l->att_ln, x, T, d, w.h);
         if (pc_ok) {
             const size_t o = (size_t)i * H * pcP;
-            w.pcq = m->pc_q + o * kw, w.pcs = m->pc_s + o, w.pcsum = m->pc_sum ? m->pc_sum + o : NULL;
+            w.pcq = st->pc_q + o * lo.kw, w.pcs = st->pc_s + o, w.pcsum = st->pc_sum ? st->pc_sum + o : NULL;
         }
-        PB(4); attention(m, l, w.h, w.pe, T, &w, tmp, x); PE(4);
-        /* convolution module */
-        norm(m, &l->conv_ln, x, T, d, w.h);
-        PB(5); conv_module(m, l, w.h, T, &w, tmp, x); PE(5);
-        /* macaron FFN 2 */
-        PB(7); norm(m, &l->ffn_ln[1], x, T, d, w.h); PE(7);
-        PB(3); ffn(m, &l->ffn1[1], &l->ffn2[1], w.h, T, &w, x); PE(3);
-        norm(m, &l->out_ln, x, T, d, x);
+        PB(4); attention(m, st, l, w.h, w.pe, T, &w, tmp, x); PE(4);
+        norm(m, st, &l->conv_ln, x, T, d, w.h);
+        PB(5); conv_module(m, st, l, w.h, T, &w, tmp, x); PE(5);
+        PB(7); norm(m, st, &l->ffn_ln[1], x, T, d, w.h); PE(7);
+        PB(3); ffn(m, st, &l->ffn1[1], &l->ffn2[1], w.h, T, &w, x); PE(3);
+        norm(m, st, &l->out_ln, x, T, d, x);
+#ifndef TSTT_NO_STDIO
         if (m->dump_dir[0]) {
             char nm[16];
             snprintf(nm, sizeof nm, "l%02d", i);
             dump(m, nm, x, Td);
         }
+#endif
     }
     size_t n = 0;
+#ifndef TSTT_NO_TDT
     if (m->tdt) {
         PB(9);
-        n = tdt_greedy(m, x, T, w.big, tscr, out, out_cap);
+        n = tdt_greedy(m, st, x, T, w.big, tscr, out, out_cap);
         PE(9);
-    } else { /* CTC head + greedy decode */
+    } else
+#endif
+    { /* CTC head + greedy decode (strip-CTC unless dumping full logits) */
         float *logits = w.big;
+        int prev = -1;
         PB(8);
-        linear(m, &m->dec, x, T, logits);
+        if (want_dump) {
+            linear(st, &m->dec, x, T, logits);
+            dump(m, "logits", logits, (size_t)T * V);
+            if (!st->err) ctc_greedy_step(m, logits, T, &prev, out, out_cap, &n);
+        } else {
+            for (int t0 = 0; t0 < T && !st->err; t0 += CTC_STRIP) {
+                const int nt = T - t0 < CTC_STRIP ? T - t0 : CTC_STRIP;
+                linear(st, &m->dec, x + (size_t)t0 * d, nt, logits);
+                if (!st->err) ctc_greedy_step(m, logits, nt, &prev, out, out_cap, &n);
+            }
+        }
         PE(8);
-        dump(m, "logits", logits, (size_t)T * V);
-        if (!m->err) n = ctc_greedy(m, logits, T, out, out_cap);
     }
     while (n > 0 && out[n - 1] == ' ') n--;
     if (out_cap) out[n] = 0;
-    if (m->err) {
+    if (st->err) {
         if (out_cap) out[0] = 0;
         return -1;
     }
     return (int)n;
+}
+
+int tstt_transcribe(tstt_model *m, const float *audio, int n_samples, char *out, size_t out_cap) {
+    return tstt_transcribe_state(m, m ? m->def : NULL, audio, n_samples, out, out_cap);
+}
+
+/* ------------------------------------------------------------------ core chunked transcription */
+/* Splits long audio at quietest 300 ms energy dips (O(1) scratch, zero audio copy, float32 only) and runs chunks
+ * concurrently over the model's thread pool using one shared immutable model and per-worker tstt_state. */
+typedef struct { int start, len; } chunk_span_t;
+typedef struct {
+    const tstt_model *m;
+    const float *audio;
+    const chunk_span_t *spans;
+    tstt_state **states;
+    char **texts;
+} chunk_job_t;
+
+static void chunk_worker(void *a, int task, int th) {
+    chunk_job_t *j = (chunk_job_t *)a;
+    const chunk_span_t sp = j->spans[task];
+    const size_t cap = (size_t)(sp.len / 400 + 256); /* >= 40 chars/sec + headroom */
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    if (tstt_transcribe_state(j->m, j->states[th], j->audio + sp.start, sp.len, buf, cap) < 0) {
+        free(buf);
+        return;
+    }
+    j->texts[task] = buf;
+}
+
+static float frame_energy(const float *x, int n) {
+    float s = 0.f;
+    for (int i = 0; i < n; i++) s += x[i] * x[i];
+    return s / (float)n;
+}
+
+int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, float max_chunk_s, char *out, size_t out_cap) {
+    if (out && out_cap) out[0] = 0;
+    if (!m || !m->def || n_samples < 0 || n_samples > TSTT_MAX_SAMPLES || (!audio && n_samples > 0) || (!out && out_cap))
+        return -1;
+    if (max_chunk_s <= 0.f) max_chunk_s = 20.0f;
+    if (max_chunk_s < 2.0f) max_chunk_s = 2.0f;
+    const int CF = 320; /* 20 ms at 16 kHz */
+    const int max_f = (int)(max_chunk_s * (16000.f / CF));
+    const int max_s = max_f * CF;
+    if (n_samples <= max_s) return tstt_transcribe_state(m, m->def, audio, n_samples, out, out_cap);
+    for (int i = 0; i < n_samples; i++)
+        if (!isfinite(audio[i])) return -1;
+
+    /* Find chunk boundaries at the quietest 300 ms (15-frame) energy dip in the last 40% of each window. */
+    const int nf = n_samples / CF, min_f = max_f * 3 / 5, W = 15;
+    int cap_sp = nf / (min_f > 1 ? min_f : 1) + 4, n_sp = 0;
+    chunk_span_t *spans = (chunk_span_t *)malloc(sizeof *spans * (size_t)cap_sp);
+    if (!spans) return -1;
+    int f0 = 0;
+    while (f0 * CF < n_samples) {
+        const int s0 = f0 * CF, rem = n_samples - s0;
+        if (n_sp == cap_sp) {
+            cap_sp *= 2;
+            chunk_span_t *ns = (chunk_span_t *)realloc(spans, sizeof *spans * (size_t)cap_sp);
+            if (!ns) { free(spans); return -1; }
+            spans = ns;
+        }
+        if (rem <= max_s) {
+            spans[n_sp++] = (chunk_span_t){s0, rem};
+            break;
+        }
+        const int f_lo = f0 + min_f, f_hi = f0 + max_f < nf ? f0 + max_f : nf;
+        float ring[15];
+        float wsum = 0.f, best_e = INFINITY;
+        int best_f = f_hi;
+        const int scan0 = f_lo - W + 1 > f0 ? f_lo - W + 1 : f0;
+        int rlen = 0, rpos = 0;
+        for (int f = scan0; f < f_hi; f++) {
+            const float e = frame_energy(audio + f * CF, CF);
+            if (rlen < W) { ring[rlen++] = e; wsum += e; }
+            else { wsum += e - ring[rpos]; ring[rpos] = e; rpos = (rpos + 1) % W; }
+            if (f >= f_lo && rlen == W && wsum <= best_e) { best_e = wsum; best_f = f - W / 2; }
+        }
+        if (best_f <= f0) best_f = f_hi;
+        spans[n_sp++] = (chunk_span_t){s0, best_f * CF - s0};
+        f0 = best_f;
+    }
+
+    size_t pos = 0;
+    int err = 0;
+    tstt_state *def = m->def;
+    if (def->nthreads <= 1 || n_sp <= 1) {
+        /* Serial path (1 thread / MCU): reuses def->arena with zero extra states or text buffers. */
+        for (int i = 0; i < n_sp && !err; i++) {
+            if (pos > 0 && pos + 1 < out_cap) out[pos++] = ' ';
+            const int r = tstt_transcribe_state(m, def, audio + spans[i].start, spans[i].len,
+                                                out + pos, out_cap > pos ? out_cap - pos : 0);
+            if (r < 0) err = 1;
+            else if (r == 0 && pos > 0 && out[pos - 1] == ' ') pos--;
+            else pos += (size_t)r;
+        }
+    } else {
+        /* Parallel path: share one immutable tstt_model across worker states on the existing tstt_pool. */
+        tstt_pool *pool = def->ctx.pool;
+        const int saved_nt = def->nthreads;
+        const int nw = n_sp < saved_nt ? n_sp : saved_nt;
+        tstt_state *states[64] = {0};
+        char **texts = (char **)calloc((size_t)n_sp, sizeof(char *));
+        if (!texts) { free(spans); return -1; }
+        def->ctx.pool = NULL;
+        def->nthreads = 1;
+        states[0] = def;
+        for (int i = 1; i < nw; i++) {
+            states[i] = tstt_state_new(m);
+            if (!states[i]) { err = 1; break; }
+        }
+        if (!err) {
+            chunk_job_t job = {m, audio, spans, states, texts};
+            tstt_pool_run(pool, n_sp, chunk_worker, &job);
+            for (int i = 0; i < n_sp; i++)
+                if (!texts[i]) err = 1;
+        }
+        def->ctx.pool = pool;
+        def->nthreads = saved_nt;
+        for (int i = 1; i < nw; i++) tstt_state_free(states[i]);
+        if (!err) {
+            for (int i = 0; i < n_sp; i++) {
+                if (!texts[i][0]) continue;
+                if (pos > 0 && pos + 1 < out_cap) out[pos++] = ' ';
+                const size_t len = strlen(texts[i]);
+                const size_t take = out_cap > pos + 1 ? (len < out_cap - pos - 1 ? len : out_cap - pos - 1) : 0;
+                if (take) memcpy(out + pos, texts[i], take);
+                pos += take;
+            }
+        }
+        for (int i = 0; i < n_sp; i++) free(texts[i]);
+        free(texts);
+    }
+    free(spans);
+    if (out_cap) out[pos < out_cap ? pos : out_cap - 1] = 0;
+    return err ? -1 : (int)pos;
 }
