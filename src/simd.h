@@ -204,7 +204,7 @@ typedef struct { v128_t abs, neg; } va; /* |x|, and 0xff where x < 0 */
 static inline vb vb_load(const int8_t *p) { return wasm_v128_load(p); }
 static inline va va_load(const int8_t *p) {
     const v128_t x = wasm_v128_load(p);
-    va r = {wasm_i8x16_abs(x), wasm_i8x16_shr(x, 7)};
+    va r = {wasm_i8x16_abs(x), wasm_i8x16_lt(x, wasm_i8x16_splat(0))};
     return r;
 }
 static inline vi vi_dota(vi acc, va a, vb w) { /* sum x * w = sum |x| * (w * sign(x)) */
@@ -213,7 +213,7 @@ static inline vi vi_dota(vi acc, va a, vb w) { /* sum x * w = sum |x| * (w * sig
 static inline vi vi_dot(vi acc, vb a, vb b) { return vi_dota(acc, va_load((const int8_t *)&a), b); }
 #else
 #define TSTT_SIMD_NAME "wasm-simd128"
-typedef struct { v128_t lo, hi; } vb; /* 2 x (8 x i16) */
+typedef v128_t vb; /* 16 x i8 */
 #endif
 static inline vf vf_zero(void) { return wasm_f32x4_splat(0.f); }
 static inline vf vf_set1(float s) { return wasm_f32x4_splat(s); }
@@ -233,11 +233,9 @@ static inline float vf_sum(vf a) {
            (wasm_f32x4_extract_lane(a, 2) + wasm_f32x4_extract_lane(a, 3));
 }
 static inline float vf_hmax(vf a) {
-    float m = wasm_f32x4_extract_lane(a, 0), t;
-    t = wasm_f32x4_extract_lane(a, 1); m = t > m ? t : m;
-    t = wasm_f32x4_extract_lane(a, 2); m = t > m ? t : m;
-    t = wasm_f32x4_extract_lane(a, 3); m = t > m ? t : m;
-    return m;
+    a = wasm_f32x4_pmax(a, wasm_i32x4_shuffle(a, a, 2, 3, 0, 1));
+    a = wasm_f32x4_pmax(a, wasm_i32x4_shuffle(a, a, 1, 0, 3, 2));
+    return wasm_f32x4_extract_lane(a, 0);
 }
 static inline vf vf_hsum4(vf a, vf b, vf c, vf d) {
     const v128_t ab0 = wasm_i32x4_shuffle(a, b, 0, 2, 4, 6), ab1 = wasm_i32x4_shuffle(a, b, 1, 3, 5, 7);
@@ -247,8 +245,8 @@ static inline vf vf_hsum4(vf a, vf b, vf c, vf d) {
 }
 static inline vf vf_exp(vf x) {
     const vf lo = wasm_f32x4_splat(TSTT_EXP_LO), hi = wasm_f32x4_splat(TSTT_EXP_HI);
-    x = wasm_v128_bitselect(x, lo, wasm_f32x4_gt(x, lo));
-    x = wasm_v128_bitselect(x, hi, wasm_f32x4_lt(x, hi));
+    x = wasm_f32x4_pmax(lo, x);
+    x = wasm_f32x4_pmin(hi, x);
     const vf h = wasm_v128_bitselect(wasm_f32x4_splat(0.5f), wasm_f32x4_splat(-0.5f), wasm_f32x4_ge(x, wasm_f32x4_splat(0.f)));
     const v128_t ni = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_add(wasm_f32x4_mul(x, wasm_f32x4_splat(TSTT_LOG2E)), h));
     const vf n = wasm_f32x4_convert_i32x4(ni);
@@ -271,13 +269,10 @@ static inline void vf_qstore16(int8_t *q, vf a, vf b, vf c, vf d) {
 }
 static inline vi vi_zero(void) { return wasm_i32x4_splat(0); }
 #if !defined(__wasm_relaxed_simd__)
-static inline vb vb_load(const int8_t *p) {
-    v128_t v = wasm_v128_load(p);
-    vb r = {wasm_i16x8_extend_low_i8x16(v), wasm_i16x8_extend_high_i8x16(v)};
-    return r;
-}
+static inline vb vb_load(const int8_t *p) { return wasm_v128_load(p); }
 static inline vi vi_dot(vi acc, vb a, vb b) {
-    return wasm_i32x4_add(acc, wasm_i32x4_add(wasm_i32x4_dot_i16x8(a.lo, b.lo), wasm_i32x4_dot_i16x8(a.hi, b.hi)));
+    const v128_t p = wasm_i16x8_add(wasm_i16x8_extmul_low_i8x16(a, b), wasm_i16x8_extmul_high_i8x16(a, b));
+    return wasm_i32x4_add(acc, wasm_i32x4_extadd_pairwise_i16x8(p));
 }
 #endif
 static inline vf vi_to_vf(vi a) { return wasm_f32x4_convert_i32x4(a); }

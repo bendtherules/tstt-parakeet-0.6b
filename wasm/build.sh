@@ -26,8 +26,8 @@ RT=${WASI_RT:-$B/opt/wasi-runtimes/share/wasi-runtimes/lib/wasm32-unknown-wasip1
 RT_MT=${WASI_RT_MT:-$B/opt/wasi-runtimes/share/wasi-runtimes/lib/wasm32-unknown-wasip1-threads/libclang_rt.builtins.a}
 # -ffp-contract=off: with relaxed SIMD enabled, LLVM may lower a contracted a*b+c to f32x4.relaxed_madd, which is
 # fused on some hosts and not on others; off keeps every float result identical on every engine and CPU.
-F="--target=wasm32-wasip1 --sysroot=$SYSROOT -O2 -std=c99 -ffp-contract=off -Wall -Wextra -Wno-unused-function -DTSTT_NO_THREADS"
-L="-fuse-ld=$LD -Wl,-z,stack-size=1048576 -Wl,--initial-memory=33554432 $RT"
+F="--target=wasm32-wasip1 --sysroot=$SYSROOT -O2 -std=c99 -ffp-contract=off -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-function -DTSTT_NO_THREADS"
+L="-fuse-ld=$LD -Wl,--gc-sections -Wl,-z,stack-size=1048576 -Wl,--initial-memory=33554432 $RT"
 SRC="src/frontend.c src/model.c src/wav.c src/dispatch.c src/threads.c"
 O=build/wasm
 mkdir -p $O web/wasm
@@ -47,7 +47,7 @@ done
 # Threaded library: imported shared memory (the JS side creates it: 32 MiB initial, 1 GiB maximum, web/tstt-wasm.js
 # MT_PAGES; a shared memory needs a maximum, and every thread instance uses the same one), wasi-threads thread-spawn.
 FT=$(echo "$F" | sed 's/wasm32-wasip1/wasm32-wasip1-threads/; s/ -DTSTT_NO_THREADS//')
-LT="-fuse-ld=$LD -Wl,-z,stack-size=1048576 -Wl,--initial-memory=33554432 -Wl,--max-memory=1073741824 -Wl,--import-memory -Wl,--export-memory -Wl,--shared-memory $RT_MT"
+LT="-fuse-ld=$LD -Wl,--gc-sections -Wl,-z,stack-size=1048576 -Wl,--initial-memory=33554432 -Wl,--max-memory=1073741824 -Wl,--import-memory -Wl,--export-memory -Wl,--shared-memory $RT_MT"
 for v in simd128 relaxed; do
     case $v in simd128) S="-msimd128";; relaxed) S="-msimd128 -mrelaxed-simd";; esac
     $CC $FT -pthread $S -c src/kernels.c -o $O/kernels_$v-mt.o

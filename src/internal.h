@@ -153,9 +153,12 @@ int tstt_gemm_silu_quant(tstt_ctx *c, const mat_t *W, const float *bias, const f
 void tstt_parallel_for(tstt_pool *p, int n, int align, int grain, void (*fn)(void *arg, int i0, int i1), void *arg);
 
 /* front-end */
+#define TSTT_MEL_SCRATCH_FLOATS 1281 /* 512 (frame) + 257 (power) + 256 (re) + 256 (im) */
 int tstt_mel_frames(int L); /* number of mel frames for L samples (0 if L < 2) */
 int tstt_mel(const float *window, const float *fb, const float *audio, int L, float *mel); /* mel: [frames][80] */
 void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel);
+/* Same as tstt_mel_range, using caller-provided scratch (TSTT_MEL_SCRATCH_FLOATS floats) to keep C stack < 512 B. */
+void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel, float *scr);
 void tstt_mel_normalize(float *mel, int T);
 void tstt_frontend_init(void);
 

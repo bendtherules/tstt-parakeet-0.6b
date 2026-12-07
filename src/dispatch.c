@@ -258,14 +258,15 @@ static int gemm_input(tstt_ctx *c, gjob_t *j, const qbuf_t *xq) {
  * (a multiple of every kernel's row tile). Returns the number of tasks (1: run on the calling thread). */
 static int gemm_tasks(const tstt_ctx *c, gjob_t *j) {
     const int N = j->W->N, K = j->W->K, M = j->M, size = tstt_pool_size(c->pool), nblk = (N + 15) / 16;
-    const double macs = (double)M * N * K;
+    const int64_t macs = (int64_t)M * N * K;
     j->cols = N, j->rows = M, j->nct = 1;
 #ifdef TSTT_ACCELERATE
     if (j->W->f) return 1; /* f32 on AMX: one call is faster than column blocks on several threads (measured) */
 #endif
-    if (size < 2 || macs < 2.0 * PAR_MIN_MACS || (M <= 2 && macs < PAR_MIN_GEMV)) return 1;
+    if (size < 2 || macs < 2 * (int64_t)PAR_MIN_MACS || (M <= 2 && macs < PAR_MIN_GEMV)) return 1;
     int per = (nblk + 4 * size - 1) / (4 * size); /* 16-column blocks per task: ~4 tasks per thread ... */
-    const int minb = (int)(PAR_MIN_MACS / ((double)M * 16 * K)) + 1; /* ... but none too small */
+    const int64_t mk16 = (int64_t)M * 16 * K;
+    const int minb = mk16 > 0 ? (int)(PAR_MIN_MACS / mk16) + 1 : 1; /* ... but none too small */
     if (per < minb) per = minb;
     if (per > nblk) per = nblk;
     j->cols = 16 * per;
@@ -273,8 +274,8 @@ static int gemm_tasks(const tstt_ctx *c, gjob_t *j) {
     if (j->nct < 2 * size && M >= 24) { /* 2-D: row blocks as well */
         const int want = (4 * size + j->nct - 1) / j->nct;            /* row blocks for ~4 tasks per thread */
         int rows = ((M + want - 1) / want + 11) / 12 * 12;
-        const double per_row = (double)j->cols * K;
-        if (rows * per_row < PAR_MIN_MACS) rows = ((int)(PAR_MIN_MACS / per_row) + 12) / 12 * 12;
+        const int64_t per_row = (int64_t)j->cols * K;
+        if (per_row > 0 && (int64_t)rows * per_row < PAR_MIN_MACS) rows = ((int)(PAR_MIN_MACS / per_row) + 12) / 12 * 12;
         if (rows < M) j->rows = rows;
     }
     return j->nct * ((M + j->rows - 1) / j->rows);

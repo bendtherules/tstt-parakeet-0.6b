@@ -42,13 +42,16 @@ static double now(void) {
 
 static double total_audio = 0, total_compute = 0;
 static char text[1 << 16];
+static int use_chunk = 0;
+static float chunk_s = 20.0f;
 
 static int run(tstt_model *m, const char *id, const char *path) {
     float *a = NULL;
     int n = 0;
     if (tstt_read_wav(path, &a, &n) != 0) { fprintf(stderr, "cannot read %s\n", path); return 1; }
     double t0 = now();
-    int r = tstt_transcribe(m, a, n, text, sizeof text);
+    int r = use_chunk ? tstt_transcribe_chunked(m, a, n, chunk_s, text, sizeof text)
+                      : tstt_transcribe(m, a, n, text, sizeof text);
     total_compute += now() - t0;
     if (r < 0) fprintf(stderr, "%s: transcription failed (invalid samples or out of memory)\n", path);
     total_audio += n / 16000.0;
@@ -79,6 +82,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-pos-cache")) flags |= TSTT_FLAG_NO_POS_CACHE;
         else if (!strcmp(argv[i], "--fast-lstm")) flags |= TSTT_FLAG_FAST_LSTM;
         else if (!strcmp(argv[i], "--no-file-rowsums")) flags |= TSTT_FLAG_NO_FILE_ROWSUMS;
+        else if (!strcmp(argv[i], "--chunk")) use_chunk = 1;
+        else if (!strcmp(argv[i], "--chunk-s") && i + 1 < argc) { use_chunk = 1; chunk_s = (float)atof(argv[++i]); }
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) threads = atoi(argv[++i]);
         else { first = i; break; }
     }
