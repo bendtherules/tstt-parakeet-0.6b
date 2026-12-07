@@ -11,7 +11,11 @@ const SR = 16000;
 
 const ui = { cube: $("cube"), setup: $("setup"), lines: $("lines"), hint: $("hint"), copy: $("copy"), sound: $("sound"),
   status: $("status"), copyCmd: $("copy-cmd"), waiting: $("waiting"), tabs: [$("tab-browser"), $("tab-local")],
-  cancel: $("cancel"), models: [...document.querySelectorAll("#models button")] };
+  cancel: $("cancel"), models: [...document.querySelectorAll("#models button")],
+  bench: $("bench"), benchToggle: $("bench-toggle"), benchClose: $("bench-close"), benchBackdrop: $("bench-backdrop"),
+  benchBadge: $("bench-badge"), benchModelTag: $("bench-model-tag"), benchMetrics: $("bench-metrics"),
+  benchX: $("bench-x"), benchXLbl: $("bench-x-lbl"), benchMs: $("bench-ms"), benchMsLbl: $("bench-ms-lbl"),
+  benchNote: $("bench-note"), benchRun: $("bench-run") };
 
 // ------------------------------------------------------------------ state
 // state: demo | idle | loading | listening | stopping | stopped | connecting / setup (local app not reachable)
@@ -72,23 +76,26 @@ const speed = () => (st.decodeSec > 0 ? `${Math.round(st.audioSec / st.decodeSec
 let cachedModel = false;
 function status() {
   const parts = [];
+  const spd = speed();
   if (st.mode === "browser") {
     const b = engines.browser;
     parts.push("on this device", "0 bytes of audio sent");
-    if (speed()) parts.push(speed());
+    if (spd) parts.push(`<span class="spd">${spd}</span>`);
     parts.push(b.isLoaded() || cachedModel || !b.spec.bytes ? b.label : `${b.label} (${mb(b.spec.bytes)})`);
     if (b.isLoaded() && b.info.threads > 1) parts.push(`${b.info.threads} threads`);
   } else {
     parts.push(`local app · 127.0.0.1:${port}`, "audio stays on this computer");
-    if (speed()) parts.push(speed());
+    if (spd) parts.push(`<span class="spd">${spd}</span>`);
     if (engines.local.label) parts.push(engines.local.label);
   }
   ui.status.innerHTML = parts.map((p, i) => (i === 0 ? `<b>${p}</b>` : p)).join(" · ");
+  updateBenchMeta();
 }
 
 function setState(s) {
   st.state = s;
   document.body.classList.toggle("demo", s === "demo");
+  document.body.classList.toggle("setup", s === "setup");
   ui.setup.hidden = s !== "setup";
   ui.cube.hidden = s === "setup";
   ui.cube.setAttribute("aria-label", s === "listening" ? "Stop listening" : "Start listening");
@@ -96,6 +103,7 @@ function setState(s) {
   ui.copy.hidden = !(s === "stopped" && st.finals.join(" ").trim());
   if (s !== "loading") ui.cancel.hidden = true;
   for (const b of ui.models) b.disabled = ["loading", "listening", "stopping"].includes(s);
+  if (ui.benchRun && !benchState.running) ui.benchRun.disabled = ["loading", "listening", "stopping"].includes(s);
   document.body.classList.toggle("local", st.mode === "local");
   cube.dim = s === "setup" ? 1 : 0;
   if (s === "setup") cube.target = 0.35;
@@ -174,13 +182,13 @@ for (const e of Object.values(engines)) {
   });
   e.on("ready", (m) => { log({ type: "ready", model: m.model, load_ms: m.load_ms }); st.model = m.model; });
   e.on("partial", (m) => {
-    if (e !== eng()) return;
+    if (e !== eng() || benchState.running) return;
     log({ type: "partial", seg: m.seg, text: m.text, decode_ms: m.decode_ms, seg_sec: m.seg_sec });
     if (m.seg <= st.lastFinalSeg) return;
     st.partial = m.text; addSpeed(m); renderLive();
   });
   e.on("final", (m) => {
-    if (e !== eng()) return;
+    if (e !== eng() || benchState.running) return;
     log({ type: "final", seg: m.seg, text: m.text, decode_ms: m.decode_ms, seg_sec: m.seg_sec, reason: m.reason,
       audio_start: m.audio_start, audio_end: m.audio_end });
     st.lastFinalSeg = Math.max(st.lastFinalSeg, m.seg);
@@ -190,7 +198,11 @@ for (const e of Object.values(engines)) {
   e.on("error", (m) => { log({ type: "error", message: m.message }); if (e === eng()) hint(m.message, true); });
 }
 function addSpeed(m) {
-  if (m.seg_sec > 0 && m.decode_ms > 0) { st.audioSec += m.seg_sec; st.decodeSec += m.decode_ms / 1000; status(); }
+  if (m.seg_sec > 0 && m.decode_ms > 0) {
+    st.audioSec += m.seg_sec; st.decodeSec += m.decode_ms / 1000;
+    status();
+    if (!benchState.running) showLiveBench(st.audioSec / st.decodeSec, m.decode_ms);
+  }
 }
 
 engines.local.on("state", ({ state }) => {
@@ -322,12 +334,14 @@ async function stopListening() {
 }
 
 ui.cube.onclick = () => {
+  if (benchState.running) return;
   if (st.state === "listening") stopListening();
   else if (["demo", "idle", "stopped"].includes(st.state)) startListening();
 };
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && st.state === "listening") { e.preventDefault(); stopListening(); }
   else if (e.key === "Escape" && st.state === "loading" && !ui.cancel.hidden) { e.preventDefault(); engines.browser.cancel(); }
+  else if (e.key === "Escape" && benchModalMode() && !ui.bench.hidden) { e.preventDefault(); setBenchOpen(false); }
 });
 async function copyText(text, btn) {
   try { await navigator.clipboard.writeText(text); } catch (_) {
@@ -375,6 +389,135 @@ if (port !== DEFAULT_PORT) { // ?port=N: the same commands with --port N
   $("cmd-clone").textContent += ` --port ${port}`;
 }
 
+// ------------------------------------------------------------------ benchmarks HUD & 1-click self-benchmark
+const benchState = { open: null, running: false, samples: null, userSet: false };
+const benchModalMode = () => window.innerWidth <= 1020 || window.innerHeight <= 600;
+
+function setBenchOpen(open, user = false) {
+  benchState.open = open;
+  if (user) benchState.userSet = true;
+  ui.bench.hidden = !open;
+  ui.benchBackdrop.hidden = !(open && benchModalMode());
+  ui.benchToggle.setAttribute("aria-expanded", String(open));
+}
+function syncBenchLayout() {
+  if (!benchState.userSet) setBenchOpen(!benchModalMode());
+  else ui.benchBackdrop.hidden = !(benchState.open && benchModalMode());
+}
+function updateBenchMeta() {
+  if (!ui.benchModelTag) return;
+  if (st.mode === "browser") {
+    const b = engines.browser;
+    ui.benchModelTag.textContent = b.spec.bytes ? `${b.spec.label} · ${mb(b.spec.bytes)}` : b.spec.label;
+  } else {
+    ui.benchModelTag.textContent = engines.local.label || "Local app";
+  }
+}
+function showLiveBench(rt, lastMs) {
+  const x = Math.round(rt);
+  if (!Number.isFinite(x) || x <= 0) return;
+  ui.benchMetrics.hidden = false;
+  ui.benchX.textContent = `${x}×`;
+  ui.benchXLbl.textContent = "real time";
+  ui.benchMs.textContent = `${Math.round(lastMs)} ms`;
+  ui.benchMsLbl.textContent = "last decode";
+  ui.benchBadge.textContent = `${x}× RT`;
+  ui.benchBadge.hidden = false;
+  const b = engines.browser;
+  const detail = st.mode === "browser" && b.isLoaded()
+    ? `${b.spec.label} · ${b.info.threads} thread${b.info.threads > 1 ? "s" : ""} · live mic`
+    : "Live session telemetry";
+  ui.benchNote.textContent = detail;
+  ui.benchNote.classList.remove("err");
+}
+
+async function decodeDemoSamples() {
+  if (benchState.samples) return benchState.samples;
+  const res = await fetch("demo/dictation.m4a");
+  if (!res.ok) throw new Error(`Could not fetch sample audio (${res.status})`);
+  const buf = await res.arrayBuffer();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ac = new AC();
+  let decoded;
+  try { decoded = await ac.decodeAudioData(buf); } finally { ac.close().catch(() => {}); }
+  const len = Math.ceil(decoded.duration * SR);
+  const off = new OfflineAudioContext(1, len, SR);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start(0);
+  const rendered = await off.startRendering();
+  benchState.samples = new Float32Array(rendered.getChannelData(0));
+  return benchState.samples;
+}
+
+async function runDeviceBenchmark() {
+  if (benchState.running || ["loading", "listening", "stopping"].includes(st.state)) return;
+  const e = st.mode === "local" && engines.local.state === "connected" ? engines.local : engines.browser;
+  benchState.running = true;
+  ui.benchRun.disabled = true;
+  ui.benchNote.classList.remove("err");
+  const prevBtn = ui.benchRun.textContent;
+  const onProg = (m) => {
+    if (!benchState.running || m.cached) return;
+    const pct = m.total ? Math.round((m.loaded / m.total) * 100) : 0;
+    ui.benchRun.textContent = `Downloading… ${pct}%`;
+    ui.benchNote.textContent = `Fetching ${e.label} (${mb(m.total || e.spec.bytes)}) once…`;
+  };
+  e.on("progress", onProg);
+  try {
+    ui.benchRun.textContent = e.kind === "browser" && !e.isLoaded() ? "Loading model…" : "Preparing audio…";
+    ui.benchNote.textContent = "Decoding 21.5 s sample clip…";
+    const [samples, info] = await Promise.all([decodeDemoSamples(), (async () => {
+      const t0 = performance.now();
+      const res = await e.prepare();
+      return { res, loadMs: performance.now() - t0 };
+    })()]);
+    cachedModel = e.kind === "browser" ? true : cachedModel;
+    ui.benchRun.textContent = "Running engine…";
+    ui.benchNote.textContent = `Transcribing ${(samples.length / SR).toFixed(1)} s on this device…`;
+    const finals = [];
+    const onF = (m) => finals.push(m);
+    e.on("final", onF);
+    const tDec0 = performance.now();
+    e.start({ adaptive_max_seg: false });
+    for (let i = 0; i < samples.length; i += 800) e.pushAudio(Float32Array.from(samples.subarray(i, i + 800)));
+    await e.stop();
+    const wallMs = performance.now() - tDec0;
+    e.handlers.final = (e.handlers.final || []).filter((f) => f !== onF);
+    const decMs = finals.reduce((a, m) => a + (m.decode_ms || 0), 0) || wallMs;
+    const audSec = finals.reduce((a, m) => a + (m.seg_sec || 0), 0) || (samples.length / SR);
+    const rt = Math.round((audSec * 1000) / decMs);
+    ui.benchMetrics.hidden = false;
+    ui.benchX.textContent = `${rt}×`;
+    ui.benchXLbl.textContent = "real time";
+    ui.benchMs.textContent = `${Math.round(decMs)} ms`;
+    ui.benchMsLbl.textContent = `for ${audSec.toFixed(1)} s`;
+    ui.benchBadge.textContent = `${rt}× RT`;
+    ui.benchBadge.hidden = false;
+    const th = info.res && info.res.threads ? `${info.res.threads} thread${info.res.threads > 1 ? "s" : ""}` : "native";
+    const modeTag = e.kind === "browser" ? `WASM · ${th}` : "Local app";
+    const name = e.kind === "browser" ? e.spec.label : (engines.local.label || "Local");
+    ui.benchNote.textContent = `${name} · ${modeTag} · load ${Math.round(info.loadMs)} ms`;
+    ui.benchRun.textContent = "Re-run benchmark";
+    status();
+  } catch (err) {
+    ui.benchNote.textContent = err && err.message ? err.message : "Benchmark failed.";
+    ui.benchNote.classList.add("err");
+    ui.benchRun.textContent = prevBtn;
+  } finally {
+    e.handlers.progress = (e.handlers.progress || []).filter((f) => f !== onProg);
+    benchState.running = false;
+    ui.benchRun.disabled = ["loading", "listening", "stopping"].includes(st.state);
+  }
+}
+
+ui.benchToggle.onclick = () => setBenchOpen(ui.bench.hidden, true);
+ui.benchClose.onclick = () => setBenchOpen(false, true);
+ui.benchBackdrop.onclick = () => setBenchOpen(false, true);
+ui.benchRun.onclick = () => runDeviceBenchmark();
+addEventListener("resize", syncBenchLayout);
+
 // ------------------------------------------------------------------ cube + frame loop
 const cube = new Cube($("gl"), { reducedMotion: reduced });
 cube.assembly = reduced ? 1 : 0; // assembles once on open
@@ -395,6 +538,7 @@ function loop(now) {
 // ------------------------------------------------------------------ boot
 (async () => {
   placeButton();
+  syncBenchLayout();
   if (!engines.browser.supported()) hint("This browser cannot run the in-browser engine (no WebAssembly SIMD). Try the Local app tab.", true);
   if (engines.browser.modelId !== "custom") await setModel(engines.browser.modelId);
   else { ui.models.forEach((x) => (x.hidden = true)); cachedModel = await engines.browser.isCached(); }

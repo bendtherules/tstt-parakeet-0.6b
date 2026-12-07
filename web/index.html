@@ -17,9 +17,16 @@
   <a class="brand" href="https://github.com/spelabs-ai/tstt" aria-label="SPE Labs tstt on GitHub">
     <img src="assets/spe-labs.png" alt="SPE Labs" width="88" height="18"><span>tstt</span>
   </a>
-  <div class="seg" role="radiogroup" aria-label="Where the engine runs">
-    <button id="tab-browser" role="radio" aria-checked="true" data-mode="browser">In browser</button>
-    <button id="tab-local" role="radio" aria-checked="false" data-mode="local">Local app</button>
+  <div class="hdr-right">
+    <button id="bench-toggle" class="pill-btn" aria-expanded="true" aria-controls="bench" title="Show or hide benchmarks">
+      <svg class="bars-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="9" width="3" height="5.5" rx="0.8"/><rect x="6.5" y="5.5" width="3" height="9" rx="0.8"/><rect x="11.5" y="2" width="3" height="12.5" rx="0.8"/></svg>
+      <span>Benchmarks</span>
+      <span id="bench-badge" class="pill-badge" hidden></span>
+    </button>
+    <div class="seg" role="radiogroup" aria-label="Where the engine runs">
+      <button id="tab-browser" role="radio" aria-checked="true" data-mode="browser">In browser</button>
+      <button id="tab-local" role="radio" aria-checked="false" data-mode="local">Local app</button>
+    </div>
   </div>
 </header>
 
@@ -41,6 +48,72 @@
         <code id="cmd-clone">make &amp;&amp; build/tstt serve</code><br><span id="waiting">Waiting for 127.0.0.1:8765…</span></p>
       <p class="setup-sub" id="lna-note">If the browser asks to connect to devices on your network, allow it: that is how this page reaches the app on 127.0.0.1.</p>
     </div>
+
+    <div id="bench-backdrop" hidden></div>
+    <aside id="bench" aria-label="Engine benchmarks">
+      <div class="b-head">
+        <div>
+          <div class="b-eyebrow">Benchmarks</div>
+          <div class="b-sub">Parakeet 110M int8 · 1 CPU core</div>
+        </div>
+        <button id="bench-close" class="b-close" aria-label="Hide benchmarks" title="Hide benchmarks">&times;</button>
+      </div>
+
+      <div class="b-group">
+        <div class="b-ghead"><span>1 h of audio</span><span class="b-delta">1.9&times; ONNX · 5&times; ggml</span></div>
+        <div class="b-row b-win">
+          <div class="b-meta"><span class="b-name">tstt</span><span class="b-val">~25 s</span></div>
+          <div class="b-track"><div class="b-fill s-tstt"></div></div>
+        </div>
+        <div class="b-row">
+          <div class="b-meta"><span class="b-name">ONNX Runtime</span><span class="b-val">~47 s</span></div>
+          <div class="b-track"><div class="b-fill s-onnx"></div></div>
+        </div>
+        <div class="b-row">
+          <div class="b-meta"><span class="b-name">transcribe.cpp</span><span class="b-val">~2m 10s</span></div>
+          <div class="b-track"><div class="b-fill s-tc"></div></div>
+        </div>
+        <div class="b-row">
+          <div class="b-meta"><span class="b-name">parakeet.cpp</span><span class="b-val">~2m 15s</span></div>
+          <div class="b-track"><div class="b-fill s-pc"></div></div>
+        </div>
+      </div>
+
+      <div class="b-group">
+        <div class="b-ghead"><span>Peak RAM <small>(35 s clip)</small></span><span class="b-delta">3.3&times; less</span></div>
+        <div class="b-row b-win">
+          <div class="b-meta"><span class="b-name">tstt</span><span class="b-val">131 MiB</span></div>
+          <div class="b-track"><div class="b-fill m-tstt"></div></div>
+        </div>
+        <div class="b-row">
+          <div class="b-meta"><span class="b-name">parakeet.cpp</span><span class="b-val">356 MiB</span></div>
+          <div class="b-track"><div class="b-fill m-pc"></div></div>
+        </div>
+        <div class="b-row">
+          <div class="b-meta"><span class="b-name">transcribe.cpp</span><span class="b-val">415 MiB</span></div>
+          <div class="b-track"><div class="b-fill m-tc"></div></div>
+        </div>
+        <div class="b-row">
+          <div class="b-meta"><span class="b-name">ONNX Runtime</span><span class="b-val">427 MiB</span></div>
+          <div class="b-track"><div class="b-fill m-onnx"></div></div>
+        </div>
+      </div>
+
+      <div class="b-live">
+        <div class="b-ghead"><span>This device</span><span id="bench-model-tag" class="b-tag">Tiny · 14 MB</span></div>
+        <div id="bench-metrics" class="b-metrics" hidden>
+          <div class="b-stat"><strong id="bench-x">—</strong><span id="bench-x-lbl">real time</span></div>
+          <div class="b-stat"><strong id="bench-ms">—</strong><span id="bench-ms-lbl">decode</span></div>
+        </div>
+        <div id="bench-note" class="b-note">Run a 21.5 s clip in WebAssembly — no mic needed.</div>
+        <button id="bench-run" class="b-run">Benchmark this device</button>
+      </div>
+
+      <div class="b-foot">
+        <span>304 KB C99 · 0 deps</span>
+        <a href="https://github.com/spelabs-ai/tstt/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Full report &#8599;</a>
+      </div>
+    </aside>
   </div>
 
   <div id="text" aria-live="polite" aria-atomic="false"><div id="lines"></div></div>
