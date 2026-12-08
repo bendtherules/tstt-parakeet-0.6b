@@ -13,6 +13,30 @@
   A tiny, fast speech recognition engine in plain C. No cloud, no GPU, no dependencies.
 </p>
 
+> ### What this fork adds
+>
+> This is **[spelabs-ai/tstt](https://github.com/spelabs-ai/tstt) plus NVIDIA `parakeet-tdt-0.6b-v2`** —
+> the 0.6B FastConformer TDT checkpoint, 5× the parameters of the Accurate model the upstream README
+> benchmarks. That needed two engine changes, both upstreamable and both inert for existing models:
+>
+> - **128 mel bins.** The 0.6B front end is 128-bin, not 80. The feature code takes the count from the
+>   checkpoint instead of assuming 80.
+> - **Two-layer prediction LSTM.** `pred_rnn_layers: 2`; layer 2 reads layer 1's hidden state through
+>   an optional `tdt.l2.{gx.w,gx.b,whh.w}` triple. Files without those tensors decode exactly as before,
+>   so the `.tstt` format did not need a version bump.
+>
+> Also in this fork: an **Android arm64 build** (NDK CMake + a JNI wrapper, no Python or ONNX at
+> runtime) used by the [untalk](https://github.com/bendtherules/untalk-android) dictation app, and a
+> prebuilt int8 checkpoint in the [`parakeet-0.6b-v2` release](../../releases/tag/parakeet-0.6b-v2).
+>
+> Measured on a Motorola Edge 50 Pro, 4 threads, int8: **RTF 0.057** (a minute of speech in ~3.4 s),
+> ~722 MB peak RSS, and transcripts identical to the ggml q4_k build of the same checkpoint on 95 s of
+> dictation (0 word edits).
+>
+> Full diff against upstream:
+> [compare `main`](https://github.com/spelabs-ai/tstt/compare/main...bendtherules:tstt-parakeet-0.6b:main)
+> · convert it yourself: [docs/MODELS.md](docs/MODELS.md#parakeet-tdt-06b-v2-128-mel-2-layer-prediction-lstm)
+
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#try-it-in-your-browser">Try it in your browser</a> ·
