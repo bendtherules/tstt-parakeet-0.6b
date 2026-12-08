@@ -49,6 +49,25 @@ curl -fL https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/resolve/main/parake
 python3 tools/add_rowsums.py models/accurate.q8.tstt models/accurate.q8rs.tstt
 ```
 
+### Parakeet TDT 0.6B v2 (128 mel, 2-layer prediction LSTM)
+
+The 0.6B is the checkpoint this fork exists for: 128 mel bins instead of 80, and a two-layer prediction LSTM
+(`pred_rnn_layers: 2`). Both are read from the checkpoint, so the command is the same and older models are
+unaffected.
+
+```sh
+mkdir -p models/parakeet-0.6b
+curl -fL https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2/resolve/main/parakeet-tdt-0.6b-v2.nemo \
+  -o models/parakeet-0.6b.nemo
+tar -xf models/parakeet-0.6b.nemo -C models/parakeet-0.6b
+.venv/bin/python tools/convert.py models/parakeet-0.6b models/parakeet-0.6b.q8.tstt \
+  --quant q8 --fold-ln --tdt
+```
+
+That produces 595 MB (623,775,367 bytes). On a phone (Motorola Edge 50 Pro, 4 threads, int8) it decodes at
+RTF 0.057 — a minute of speech in ~3.4 s — at ~722 MB peak RSS. The converted file for Android is attached to the
+`parakeet-0.6b-v2` release of this repository, with NVIDIA's attribution and the CC-BY-4.0 notice.
+
 A `.nemo` file is a tar archive; the converter reads `model_config.yaml`, `model_weights.ckpt` and the vocabulary
 from the extracted directory. Conversion takes seconds (int4 with GPTQ: a few minutes). The extracted directory can
 be deleted afterwards.

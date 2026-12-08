@@ -230,6 +230,37 @@ converted int8 files (`tiny.q8.tstt`, `accurate.q8.tstt`) with NVIDIA's attribut
 (`MODELS-LICENSE.txt`). If you share converted files, keep NVIDIA's attribution and licence. Formats (f32,
 f16, int8, int4 with GPTQ), conversion options and the file format: [docs/MODELS.md](docs/MODELS.md).
 
+## Parakeet 0.6B
+
+This fork also runs NVIDIA's **`parakeet-tdt-0.6b-v2`** — the 0.6B FastConformer TDT checkpoint, five times the
+parameters of the Accurate model and the one the
+[untalk](https://github.com/bendtherules/untalk-android) Android app ships. Two things had to change in the engine,
+both upstreamable:
+
+- **128 mel bins.** The 0.6B front end is 128-bin, not 80. The mel/feature code now takes the count from the
+  checkpoint instead of assuming 80.
+- **Two-layer prediction LSTM.** The 0.6B has `pred_rnn_layers: 2`; layer 2 reads layer 1's hidden state through an
+  optional `tdt.l2.{gx.w,gx.b,whh.w}` triple. Files without those tensors (everything above) decode exactly as
+  before, so the `.tstt` format did not need a version bump.
+
+Measured on a Motorola Edge 50 Pro with 4 threads, int8: **RTF 0.057** (a minute of speech decodes in ~3.4 s),
+~722 MB peak RSS, and transcripts identical to the ggml q4_k build of the same checkpoint on the same 95 s of
+dictation (0 word edits). On the same phone the ggml path is RTF 0.22 and 1.3 GB.
+
+```sh
+curl -fL https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2/resolve/main/parakeet-tdt-0.6b-v2.nemo \
+  -o models/parakeet-0.6b.nemo
+mkdir -p models/parakeet-0.6b && tar -xf models/parakeet-0.6b.nemo -C models/parakeet-0.6b
+.venv/bin/python tools/convert.py models/parakeet-0.6b models/parakeet-0.6b.q8.tstt \
+  --quant q8 --fold-ln --tdt
+```
+
+The result is 595 MB (623,775,367 bytes), sha256
+`09afff5652231b835135b707dba3f6a08e862efe4aea652dd5a37e6cf03ca06c`. It is CC-BY-4.0 (NVIDIA): a converted file is a
+derivative, so keep the attribution and the licence. The converted int8 file is attached to this repository's
+**`parakeet-0.6b-v2` release**, together with the CC-BY-4.0 notice; the Android JNI wrapper and its CMake build live in
+the [untalk](https://github.com/bendtherules/untalk-android) repository (`app/src/main/cpp/tstt_jni.cpp`).
+
 ## How it works
 
 ```mermaid
