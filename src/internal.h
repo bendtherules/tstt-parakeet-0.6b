@@ -157,10 +157,16 @@ void tstt_parallel_for(tstt_pool *p, int n, int align, int grain, void (*fn)(voi
 #define TSTT_MAX_MEL 128 /* front-end bins the engine can run: 80 (parakeet-tdt_ctc-110m) or 128 (0.6B v2) */
 int tstt_mel_frames(int L); /* number of mel frames for L samples (0 if L < 2) */
 /* nmel is the model's bin count (hparams[5]); mel is [frames][nmel]. */
-int tstt_mel(const float *window, const float *fb, const float *audio, int L, int nmel, float *mel);
-void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel);
+int tstt_mel(const float *window, const float *fb, const float *audio, int L, int nmel, float *mel, int pad_reflect);
+void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel,
+                     int pad_reflect);
 /* Same as tstt_mel_range, using caller-provided scratch (TSTT_MEL_SCRATCH_FLOATS floats) to keep C stack < 512 B. */
-void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel, float *scr);
+/* Log-mel of frames [t0, t1) into mel [T][nmel] (rows t0..t1-1), before normalization. Frames are independent, so
+ * the caller may compute ranges in parallel. scr: TSTT_MEL_SCRATCH_FLOATS floats (keeps C stack < 512 B for MCUs).
+ * pad_reflect != 0: torch.stft center=True reflect padding (NeMo default, parakeet); 0: constant (zero) padding
+ * (cohere_v2). Interior frames are identical in both modes; only the ~4 edge frames differ. */
+void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel,
+                      float *scr, int pad_reflect);
 void tstt_mel_normalize(float *mel, int T, int nmel);
 void tstt_frontend_init(void);
 

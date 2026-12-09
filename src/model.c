@@ -68,6 +68,7 @@ struct tstt_model {
     /* hparams */
     int n_layers, d, H, dff, ksz, n_vocab, nmel; /* nmel: front-end bins, hparams[5] */
     int sub_type, C; /* subsampling: SUB_STRIDING (C == d) or SUB_DW_STRIDING; C = subsampling conv channels */
+    int pad_reflect; /* front-end edge padding: 1 reflect (NeMo default, parakeet), 0 constant zeros (cohere_v2) */
     /* options and derived state */
     int flags;
     int no_wsum;     /* loading a head this run will not use: no row sums (they would page in its weights at load) */
@@ -456,6 +457,7 @@ static void load_tdt(tstt_model *m) {
 static tstt_model *init(tstt_model *m, int flags) {
     const uint8_t *b = m->base;
     m->flags = flags;
+    m->pad_reflect = 1; /* v1/v2 files are all NeMo-reflect; the v3 AED loader overrides from aed.cfg */
     m->k = tstt_pick_kernels(flags);
     if (m->size < HDR_SIZE || memcmp(b, "TSTT", 4) != 0) { LOG_ERR("tstt: bad magic or truncated header\n"); tstt_free(m); return NULL; }
     uint32_t hdr[18];
@@ -1136,7 +1138,7 @@ static void mel_task(void *a, int task, int th) {
     const meljob_t *j = (const meljob_t *)a;
     const int t0 = task * j->chunk, t1 = t0 + j->chunk < j->Tm ? t0 + j->chunk : j->Tm;
     tstt_mel_range_s(j->m->window, j->m->fb, j->audio, j->L, j->m->nmel, t0, t1, j->mel,
-                     j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS);
+                     j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS, j->m->pad_reflect);
 }
 
 /* ------------------------------------------------------------------ decoding */

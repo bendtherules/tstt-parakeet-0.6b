@@ -70,18 +70,24 @@ static void power512(const float *x, float *pw, float *re, float *im) {
 
 int tstt_mel_frames(int L) { return L < 2 ? 0 : L / HOP + 1; }
 
-/* pre-emphasized sample j of the reflect-padded signal (torch.stft center=True), computed on the fly so no padded
- * copy of the audio is ever allocated: p[0] = x[0], p[j] = x[j] - 0.97 x[j-1]; p[-i] = p[i], p[L-1+i] = p[L-1-i]
- * (clamped to the signal for very short inputs, as before). */
-static inline float pre(const float *x, int L, int j) {
-    if (j < 0) j = -j < L ? -j : L - 1;
-    else if (j > L - 1) { const int i = j - (L - 1); j = L - 1 - i >= 0 ? L - 1 - i : 0; }
+/* pre-emphasized sample j of the edge-padded signal (torch.stft center=True), computed on the fly so no padded
+ * copy of the audio is ever allocated: p[0] = x[0], p[j] = x[j] - 0.97 x[j-1]. pad_reflect: p[-i] = p[i],
+ * p[L-1+i] = p[L-1-i] (clamped to the signal for very short inputs, as before); pad 0 (constant): out-of-range
+ * samples are 0 (cohere_v2's stt.frontend.pad_mode "constant"). In both modes the padding is of the pre-emphasized
+ * signal, as the reference applies pre-emphasis before torch.stft. */
+static inline float pre(const float *x, int L, int j, int pad_reflect) {
+    if (j < 0 || j > L - 1) {
+        if (!pad_reflect) return 0.f;
+        if (j < 0) j = -j < L ? -j : L - 1;
+        else { const int i = j - (L - 1); j = L - 1 - i >= 0 ? L - 1 - i : 0; }
+    }
     return j == 0 ? x[0] : x[j] - 0.97f * x[j - 1];
 }
 
 /* Log-mel of frames [t0, t1) into mel [T][nmel] (rows t0..t1-1), before normalization. Frames are independent, so
  * the caller may compute ranges in parallel. scr: TSTT_MEL_SCRATCH_FLOATS floats (keeps C stack < 512 B for MCUs). */
-void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel, float *scr) {
+void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel,
+                      float *scr, int pad_reflect) {
     const int pad = NFFT / 2;
     float *fr = scr, *pw = fr + NFFT, *re = pw + NBIN, *im = re + NC;
     uint16_t lo[TSTT_MAX_MEL], hi[TSTT_MAX_MEL]; /* non-zero range of each mel filter (512 bytes on stack) */
@@ -97,7 +103,7 @@ void tstt_mel_range_s(const float *window, const float *fb, const float *audio, 
         if (j0 >= 1 && j0 + WIN <= L)
             for (int n = 0; n < WIN; n++) fr[woff + n] = (audio[j0 + n] - 0.97f * audio[j0 + n - 1]) * window[n];
         else
-            for (int n = 0; n < WIN; n++) fr[woff + n] = pre(audio, L, j0 + n) * window[n];
+            for (int n = 0; n < WIN; n++) fr[woff + n] = pre(audio, L, j0 + n, pad_reflect) * window[n];
         power512(fr, pw, re, im);
         for (int m = 0; m < nmel; m++) {
             const float *w = fb + m * NBIN;
@@ -107,9 +113,10 @@ void tstt_mel_range_s(const float *window, const float *fb, const float *audio, 
         }
     }
 }
-void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel) {
+void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int nmel, int t0, int t1, float *mel,
+                     int pad_reflect) {
     float scr[TSTT_MEL_SCRATCH_FLOATS];
-    tstt_mel_range_s(window, fb, audio, L, nmel, t0, t1, mel, scr);
+    tstt_mel_range_s(window, fb, audio, L, nmel, t0, t1, mel, scr, pad_reflect);
 }
 
 /* per-feature mean/std normalization over the T frames, in place */
@@ -134,11 +141,11 @@ void tstt_mel_normalize(float *mel, int T, int nmel) {
 }
 
 /* audio: L samples in [-1,1]. Writes tstt_mel_frames(L) frames into mel [T][nmel] (caller-allocated). Returns T. */
-int tstt_mel(const float *window, const float *fb, const float *audio, int L, int nmel, float *mel) {
+int tstt_mel(const float *window, const float *fb, const float *audio, int L, int nmel, float *mel, int pad_reflect) {
     const int T = tstt_mel_frames(L);
     if (T == 0) return 0;
     fft_init();
-    tstt_mel_range(window, fb, audio, L, nmel, 0, T, mel);
+    tstt_mel_range(window, fb, audio, L, nmel, 0, T, mel, pad_reflect);
     tstt_mel_normalize(mel, T, nmel);
     return T;
 }
