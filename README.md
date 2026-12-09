@@ -52,6 +52,9 @@ so the FFN is structurally the parakeet one and needs no new kernels.
 
 - **Parity** vs `transcribe.cpp` BF16: 0.86% word disagreement over 1,976 words of real dictation;
   int8 vs f32: 2 edits in 1,977; format-4 transcripts are byte-identical to the first cut's.
+- **Two prompt styles** ride along: `verbatim` (fillers kept, the file default) and `clean`
+  (fillers dropped — the CLI takes `--style clean`; the untalk app exposes both as its "Cohere
+  style" field).
 - **Speed** (12-core EPYC x86, no AVX-VNNI, 4 threads): RTF 0.060 on a 10 s clip, 0.044 on 306 s
   chunked — faster than the same engine running Parakeet 0.6B at every clip length (0.066 / 0.053),
   and 1.5× faster than transcribe.cpp's Q8_0 build. Phone numbers pending.
