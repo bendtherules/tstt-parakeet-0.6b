@@ -194,7 +194,9 @@ typedef char tdir_size_check[sizeof(tdir_t) == 128 ? 1 : -1];
 #define MAX_KSZ 255  /* max depthwise kernel size */
 #define MAX_DUR 16   /* TDT: max number of duration outputs */
 enum { SUB_STRIDING = 0, SUB_DW_STRIDING = 1 }; /* hparams[13]: subsampling type */
-enum { VER_CTC = 1, VER_TDT = 2, VER_AED = 3 }; /* file version: CTC parakeet, hybrid TDT, cohere_v2 AED */
+enum { VER_CTC = 1, VER_TDT = 2, VER_AED = 3, VER_AED_PACKED = 4 }; /* file version: CTC parakeet, hybrid TDT,
+    cohere_v2 AED as first ported (v3, superseded: separate gate/up + runtime 0.5) and cohere_v2 rev 4 (packed
+    gate||up FFNs, 0.5 folded at convert time; the only cohere layout the engine loads) */
 
 typedef struct { const float *g, *b; } ln_t;
 typedef struct { mat_t w; const float *b; } lin_t;
@@ -205,11 +207,12 @@ typedef struct {
     const float *u, *vb, *dw_w, *dw_b;
 } layer_t;
 
-/* cohere_v2 (version 3) encoder block: RMSNorm gains (no beta), SwiGLU macaron FFNs, RoPE attention with
+/* cohere_v2 (format version 4) encoder block: RMSNorm gains (no beta), SwiGLU macaron FFNs, RoPE attention with
  * per-head q/k norm gains, BN-folded depthwise conv. See docs/COHERE-TSTT-FORMAT.md. */
 typedef struct {
     const float *nff1, *natt, *nconv, *nff2; /* RMSNorm gains [d] */
-    lin_t gate1, up1, down1, gate2, up2, down2;
+    lin_t gu1, down1, gu2, down2; /* SwiGLU FFNs: packed gate||up [2*dff][d] (+ stacked bias), down [d][dff]
+                                      with the macaron 0.5 folded into its weights/bias (fold 3) */
     lin_t q, k, v, o;       /* o biased; q pre-scaled by 1/sqrt(hd) at convert time */
     const float *qn, *kn;   /* per-head q/k norm gains [hd] */
     lin_t pw1, pw2;
@@ -224,7 +227,7 @@ typedef struct {
     const float *sqn, *skn;             /* per-head q/k norm gains [hd] */
     lin_t cq, ck, cv, co;              /* cross-attn over enc_dec_proj output */
     const float *cqn, *ckn;
-    lin_t fg, fu, fd;                  /* SwiGLU FFN [dec_d_ff][D] x2 + [D][dec_d_ff] */
+    lin_t fgu, fd;                   /* SwiGLU FFN: packed gate||up [2*dec_d_ff][D] + down [D][dec_d_ff] (rev 4) */
 } cdec_t;
 
 struct tstt_model {
@@ -311,7 +314,7 @@ struct tstt_state {
     int arena_ext;
 };
 
-/* aed.c: the cohere_v2 (format version 3) encoder-decoder path. Dispatched from tstt_transcribe_state. */
+/* aed.c: the cohere_v2 (format version 4) encoder-decoder path. Dispatched from tstt_transcribe_state. */
 int tstt_cohere_state(const struct tstt_model *m, struct tstt_state *st, const float *audio, int n_samples, char *out, size_t out_cap);
 
 #endif

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert the handy-computer cohere-transcribe-2.0-nano GGUF into a .tstt version-3 file.
+"""Convert the handy-computer cohere-transcribe-2.0-nano GGUF into a .tstt version-4 file.
 
   python3 tools/convert_cohere.py IN.gguf OUT.tstt [--quant f32|q8] [--keep-f32 substrs]
 
@@ -12,16 +12,22 @@ from the stt.cohere_v2.*/stt.frontend.* KVs, with loud assertions on everything 
 engine implements fixed (frontend constants, dims, bn eps).
 
 The binding layout contract is docs/COHERE-TSTT-FORMAT.md: hparams slots, the aed.cfg
-bytes, tensor names/shapes/dtypes, and the two exact single-site folds done here:
+bytes, tensor names/shapes/dtypes, and the exact single-site folds done here:
   1. BatchNorm into the depthwise conv (bn eps from stt.cohere_v2.encoder.conv_bn_eps)
   2. 1/sqrt(head_dim) into the attn q weights (head_dim from
      stt.cohere_v2.encoder.head_dim); k/v/o untouched
+  3. the macaron 0.5 into each FFN's down weights+bias (exact through per-channel int8:
+     halving every row halves the row scales, so the int8 codes themselves do not change)
+What distinguishes version 4 from the port's first cut (version 3): gate||up are ONE packed
+[2*dff][d] GEMM -- stacked rows, stacked biases, encoder FFNs and decoder MLP alike -- so
+the engine runs half the FFN GEMMs and its packed-layout swiglu kernel replaces the scalar
+twin, and fold 3 moves the residual scale out of the runtime loop.
 Everything else is a pure copy/reshape/permute. No per-block output norm exists
 (cohere_v2 blocks end at ff2); ts.* (word timestamps) and the CTC label map are dropped.
 
 File layout (little endian, shared mechanics with tools/convert.py, every blob
 64-byte aligned so the engine can mmap and use it in place):
-  header   : 'TSTT' u32 version=3, u32 n_tensors, u32 hparams[16]                (76 bytes)
+  header   : 'TSTT' u32 version=4, u32 n_tensors, u32 hparams[16]                (76 bytes)
   directory: n x { char name[64]; u32 dtype; u32 ndim; u32 shape[4]; u32 group; u32 pad;
               u64 offset; u64 nbytes; u64 scale_offset; u64 scale_nbytes }        (128 bytes)
 dtype 0 = f32; 1 = i8 (row-major [N][K], per-channel: group == K, f32 scale blob [N][1]);
@@ -248,10 +254,19 @@ for i in range(L):
         put(dst + ".w", W, True)
         put(dst + ".b", b)
 
+    def ffn_packed(dst, src):
+        """SwiGLU gate||up packed (rev 4): ONE [2*dff][d] weight + stacked [2*dff] bias, the gate
+        rows above the up rows, so a single GEMM feeds the engine's packed-layout swiglu kernel
+        (out[t][c] = silu(gate[t][c]) * up[t][c])."""
+        W = np.vstack([tarr(p + src + ".gate_proj.weight"), tarr(p + src + ".up_proj.weight")])
+        b = np.concatenate([tarr(p + src + ".gate_proj.bias"), tarr(p + src + ".up_proj.bias")])
+        put(dst + ".gu.w", W, True)
+        put(dst + ".gu.b", b)
+
     put(o + "norm_ff1.w", tarr(p + "norm_ff1.weight"))
-    lin(o + "ff1.gate", "ff1.gate_proj")
-    lin(o + "ff1.up", "ff1.up_proj")
-    lin(o + "ff1.down", "ff1.down_proj")
+    ffn_packed(o + "ff1", "ff1")
+    # fold 3: the macaron branch scale rides the down rows (weights AND bias), never the runtime.
+    lin(o + "ff1.down", "ff1.down_proj", scale=0.5)
     put(o + "norm_attn.w", tarr(p + "norm_attn.weight"))
     put(o + "attn.q.w", tarr(p + "attn.linear_q.weight") * qscale, True)  # ONLY q is scaled
     put(o + "attn.k.w", tarr(p + "attn.linear_k.weight"), True)
@@ -270,9 +285,8 @@ for i in range(L):
     put(o + "conv.dw.b", (-tarr(p + "conv.bn.running_mean") + dwb) * s + tarr(p + "conv.bn.bias"))
     lin(o + "conv.pw2", "conv.pointwise2")
     put(o + "norm_ff2.w", tarr(p + "norm_ff2.weight"))
-    lin(o + "ff2.gate", "ff2.gate_proj")
-    lin(o + "ff2.up", "ff2.up_proj")
-    lin(o + "ff2.down", "ff2.down_proj")
+    ffn_packed(o + "ff2", "ff2")
+    lin(o + "ff2.down", "ff2.down_proj", scale=0.5)  # fold 3
     # cohere_v2 blocks end at ff2: NO per-block output norm exists.
 
 put("enc.final.w", tarr("enc.final_norm.weight"))
@@ -295,8 +309,8 @@ for i in range(DL):
     put(o + "cqn.w", tarr(p + "cross_attn.q_norm.weight"))
     put(o + "ckn.w", tarr(p + "cross_attn.k_norm.weight"))
     put(o + "nf.w", tarr(p + "norm_ff.weight"))
-    put(o + "fg.w", tarr(p + "ffn.gate_proj.weight"), True)    # SwiGLU, no bias
-    put(o + "fu.w", tarr(p + "ffn.up_proj.weight"), True)
+    # SwiGLU MLP, bias-free: gate||up packed as one [2*d_ff][D] weight (rev 4), like the encoder.
+    put(o + "fgu.w", np.vstack([tarr(p + "ffn.gate_proj.weight"), tarr(p + "ffn.up_proj.weight")]), True)
     put(o + "fd.w", tarr(p + "ffn.down_proj.weight"), True)
 
 put("dec.final.w", tarr("dec.final_norm.weight"))              # a norm: stays f32
@@ -321,8 +335,7 @@ def doc_shapes():
         for n in ("norm_ff1", "norm_attn", "norm_conv", "norm_ff2"):
             S[o + n + ".w"] = (d,)
         for f in ("ff1", "ff2"):
-            S[o + f + ".gate.w"] = (dff, d); S[o + f + ".gate.b"] = (dff,)
-            S[o + f + ".up.w"] = (dff, d); S[o + f + ".up.b"] = (dff,)
+            S[o + f + ".gu.w"] = (2 * dff, d); S[o + f + ".gu.b"] = (2 * dff,)  # packed gate||up (rev 4)
             S[o + f + ".down.w"] = (d, dff); S[o + f + ".down.b"] = (d,)
         for x in ("q", "k", "v"):
             S[o + f"attn.{x}.w"] = (d, d)
@@ -342,7 +355,7 @@ def doc_shapes():
             S[o + x + ".w"] = (CH * dhd, D)
         S[o + "co.w"] = (D, CH * dhd)
         S[o + "cqn.w"] = S[o + "ckn.w"] = (dhd,)
-        S[o + "fg.w"] = (dffd, D); S[o + "fu.w"] = (dffd, D); S[o + "fd.w"] = (D, dffd)
+        S[o + "fgu.w"] = (2 * dffd, D); S[o + "fd.w"] = (D, dffd)  # packed gate||up (rev 4) + down
     return S
 
 
@@ -423,7 +436,7 @@ entries.append(("vocab", 3, (len(vb),), 0, o1, len(vb), 0, 0))
 o1 = add_blob(cb)
 entries.append(("aed.cfg", 3, (len(cb),), 0, o1, len(cb), 0, 0))
 
-hdr = struct.pack("<4sII16I", b"TSTT", 3, len(entries), *hp)
+hdr = struct.pack("<4sII16I", b"TSTT", 4, len(entries), *hp)
 base = (len(hdr) + 128 * len(entries) + 63) & ~63
 with open(args.out, "wb") as f:
     f.write(hdr)
@@ -450,7 +463,7 @@ def validate(path):
     with open(path, "rb") as f:
         h = f.read(76)
         magic, ver, n = struct.unpack("<4sII", h[:12])
-        assert magic == b"TSTT" and ver == 3, f"bad magic/version {magic}/{ver}"
+        assert magic == b"TSTT" and ver == 4, f"bad magic/version {magic}/{ver}"
         hpv = struct.unpack("<16I", h[12:])
         assert hpv == tuple(hp), "hparams changed under us"
         assert n == len(entries)
@@ -549,4 +562,4 @@ print(f"aed.cfg: dec {c['dec'][0]}x{c['dec'][1]} heads {c['dec'][2]}/kv{c['dec']
 print(f"          prompt prefix {len(c['prefix'])} ids {c['prefix']}, styles {c['styles']}, "
       f"{c['n_langs']} languages (auto id {c['auto']}), default style index {c['default_style']}, "
       f"start/eos/pad/gen_max {c['ids']}")
-print("validate: OK (magic v3, all nbytes/alignments/groups per check_entry, vocab pieces == vocab_size, cfg round-trips)")
+print("validate: OK (magic v4, all nbytes/alignments/groups per check_entry, vocab pieces == vocab_size, cfg round-trips)")

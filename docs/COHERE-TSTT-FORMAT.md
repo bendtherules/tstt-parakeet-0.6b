@@ -1,11 +1,25 @@
-# .tstt version 3 — cohere_v2 (Cohere Transcribe 2) layout contract
+# .tstt version 4 — cohere_v2 (Cohere Transcribe 2) layout contract
 
 Shared contract between `tools/convert_cohere.py` (writer) and the engine
 loader (reader). Any change here is a coordinated change.
 
-The header stays 76 bytes ('TSTT', version 3, n_tensors, hparams[16]); old
-readers reject version 3 at the existing version check. hparams keep their
+The header stays 76 bytes ('TSTT', version 4, n_tensors, hparams[16]); old
+readers reject version 4 at the existing version check. hparams keep their
 v1/v2 slot meanings where applicable:
+
+Version 4 packs each SwiGLU gate||up pair into ONE [2*dff][d] GEMM — stacked
+rows, stacked biases, in the encoder FFNs and the decoder MLP alike — and
+folds the macaron 0.5 into the down weights/bias. So the engine runs half
+the FFN GEMMs, its packed-layout `swiglu` kernel, and the fused-residual GEMM
+epilogue (`acc`) that parakeet's FFN always used. Both changes are exact: the
+packed GEMM consumes the same quantized X against the same row weights, and
+halving every row of a per-channel-int8 matrix halves the row scales while
+the int8 codes stay put.
+
+Superseded: version 3 (the port's first cut — separate `.gate`/`.up` tensors,
+a runtime `x += 0.5*out` pass) is not loaded; the tensor map is incompatible
+and the loader fails with "superseded; reconvert". v1/v2 (parakeet) files are
+unaffected.
 
     [0] enc_n_layers (24)      [8]  WIN 400 (validated)
     [1] enc_d_model (768)       [9]  n_vocab (16384)
@@ -64,7 +78,12 @@ Subsampling (GGUF enc.pre_encode.conv.{0,2,3,5,6}, out):
 
 Encoder block i (GGUF enc.blocks.N):
     l{i}.norm_ff1.w [d]                       RMSNorm gains
-    l{i}.ff1.gate.w/.b [dff][d], ff1.up.w/.b [dff][d], ff1.down.w/.b [d][dff]
+    l{i}.ff1.gu.w/.b [2dff][d]                packed gate||up (gate rows above
+                                              up rows): one GEMM feeds the
+                                              table's swiglu kernel
+    l{i}.ff1.down.w/.b [d][dff]               the macaron 0.5 folded into rows
+                                              and bias — the down GEMM adds its
+                                              branch straight into the residual
     l{i}.norm_attn.w [d]
     l{i}.attn.q.w [d][d], .k.w, .v.w          (no bias)
     l{i}.attn.o.w/.b [d][d]                   (biased output proj)
@@ -74,7 +93,7 @@ Encoder block i (GGUF enc.blocks.N):
     l{i}.conv.dw.w [9][d], .b [d]             BatchNorm folded at convert time
     l{i}.conv.pw2.w/.b [d][d]
     l{i}.norm_ff2.w [d]
-    l{i}.ff2.gate/.up/.down like ff1
+    l{i}.ff2.gu/.down like ff1
     (NO per-block output norm — cohere_v2 blocks end at ff2)
 
     l{i}.attn q weights are stored WITHOUT the 1/sqrt(hd) attention scale:
@@ -97,8 +116,9 @@ Decoder block i (GGUF dec.blocks.N; D = dec_d_model, Hkv = dec_n_kv_heads):
     d{i}.co.w [D][H*hd]                       cross is full MHA over enc frames
     d{i}.cqn.w [hd], d{i}.ckn.w [hd]
     d{i}.nf.w [D]                             FFN pre-norm
-    d{i}.fg.w [dec_d_ff][D], d{i}.fu.w [dec_d_ff][D], d{i}.fd.w [D][dec_d_ff]
-                                              SwiGLU, no bias
+    d{i}.fgu.w [2*dec_d_ff][D]                SwiGLU gate||up packed (no bias),
+                                              like the encoder's ffN.gu
+    d{i}.fd.w [D][dec_d_ff]
     dec.final.w [D]
     dec.embed.w [vocab_size][D]                tied LM head, no bias
 
@@ -119,7 +139,9 @@ path is only needed for forced alignment, out of scope), the CTC label map.
     enc.pre_encode.conv.{3,6}.weight         -> sub.pw{2,3}.w (reshape(C,C))
     enc.pre_encode.out.weight                -> sub.out.w     (permute above)
     enc.blocks.N.norm_{ff1,attn,conv,ff2}.weight -> l{i}.norm_*.w
-    enc.blocks.N.ff{1,2}.{gate,up,down}_proj.{weight,bias} -> l{i}.ff*.*
+    enc.blocks.N.ff{1,2}.{gate,up}_proj.{weight,bias} -> l{i}.ff*.gu.{w,b}
+                                              (vstack: gate rows above up rows)
+    enc.blocks.N.ff{1,2}.down_proj.{weight,bias} -> l{i}.ff*.down.{w,b}, x0.5
     enc.blocks.N.attn.linear_{q,k,v}.weight  -> l{i}.attn.{q,k,v}.w
     enc.blocks.N.attn.linear_out.{weight,bias} -> l{i}.attn.o.{w,b}
     enc.blocks.N.attn.{q,k}_norm.weight      -> l{i}.attn.{q,k}n.w
@@ -135,7 +157,8 @@ path is only needed for forced alignment, out of scope), the CTC label map.
     dec.blocks.N.self_attn.{q,k}_norm.weight  -> d{i}.{sq,sk}n.w
     dec.blocks.N.cross_attn.{q,k,v,out}.weight -> d{i}.{cq,ck,cv,co}.w
     dec.blocks.N.cross_attn.{q,k}_norm.weight -> d{i}.{cq,ck}n.w
-    dec.blocks.N.ffn.{gate,up,down}_proj.weight -> d{i}.{fg,fu,fd}.w
+    dec.blocks.N.ffn.{gate,up}_proj.weight -> d{i}.fgu.w (vstack)
+    dec.blocks.N.ffn.down_proj.weight -> d{i}.fd.w
     dec.final_norm.weight                    -> dec.final.w
     frontend.mel_filterbank                  -> fe.fb
     frontend.window                          -> fe.window

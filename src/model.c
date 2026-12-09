@@ -381,7 +381,7 @@ static lin_t LINW(tstt_model *m, const char *prefix, int N, int K) {
     return l;
 }
 
-/* cohere_v2 (version 3): parse aed.cfg and load the encoder blocks, the AED decoder and the tied head. The cfg
+/* cohere_v2 (format version 4): parse aed.cfg and load the encoder blocks, the AED decoder and the tied head. The cfg
  * blob is untrusted: every read is bounds-checked against the tensor size and a malformed file fails the load
  * (never reads past the buffer, never crashes). Layout contract: docs/COHERE-TSTT-FORMAT.md. */
 static void load_aed(tstt_model *m) {
@@ -438,7 +438,7 @@ static void load_aed(tstt_model *m) {
         char *pp = nm_put(nm_u32(nm_put(pre, pre + sizeof pre, "l"), pre + sizeof pre, (unsigned)i), pre + sizeof pre, ".");
 #define P(s) (nm_put(pp, pre + sizeof pre, s), pre)
         l->nff1 = F32(m, P("norm_ff1.w"), (uint64_t)d, 0);
-        l->gate1 = LIN(m, P("ff1.gate"), dff, d); l->up1 = LIN(m, P("ff1.up"), dff, d); l->down1 = LIN(m, P("ff1.down"), d, dff);
+        l->gu1 = LIN(m, P("ff1.gu"), 2 * dff, d); l->down1 = LIN(m, P("ff1.down"), d, dff);
         l->natt = F32(m, P("norm_attn.w"), (uint64_t)d, 0);
         l->q = LINW(m, P("attn.q"), d, d); l->k = LINW(m, P("attn.k"), d, d); l->v = LINW(m, P("attn.v"), d, d);
         l->o = LIN(m, P("attn.o"), d, d);
@@ -448,7 +448,7 @@ static void load_aed(tstt_model *m) {
         l->dww = F32(m, P("conv.dw.w"), (uint64_t)ksz * d, 0); l->dwb = F32(m, P("conv.dw.b"), (uint64_t)d, 0);
         l->pw2 = LIN(m, P("conv.pw2"), d, d);
         l->nff2 = F32(m, P("norm_ff2.w"), (uint64_t)d, 0);
-        l->gate2 = LIN(m, P("ff2.gate"), dff, d); l->up2 = LIN(m, P("ff2.up"), dff, d); l->down2 = LIN(m, P("ff2.down"), d, dff);
+        l->gu2 = LIN(m, P("ff2.gu"), 2 * dff, d); l->down2 = LIN(m, P("ff2.down"), d, dff);
 #undef P
     }
     m->enc_final = F32(m, "enc.final.w", (uint64_t)d, 0);
@@ -467,7 +467,7 @@ static void load_aed(tstt_model *m) {
         l->cq = LINW(m, P("cq"), qk, D); l->ck = LINW(m, P("ck"), qk, D); l->cv = LINW(m, P("cv"), qk, D); l->co = LINW(m, P("co"), D, qk);
         l->cqn = F32(m, P("cqn.w"), (uint64_t)dhd, 0); l->ckn = F32(m, P("ckn.w"), (uint64_t)dhd, 0);
         l->nf = F32(m, P("nf.w"), (uint64_t)D, 0);
-        l->fg = LINW(m, P("fg"), dff2, D); l->fu = LINW(m, P("fu"), dff2, D); l->fd = LINW(m, P("fd"), D, dff2);
+        l->fgu = LINW(m, P("fgu"), 2 * dff2, D); l->fd = LINW(m, P("fd"), D, dff2);
 #undef P
     }
     m->dec_final = F32(m, "dec.final.w", (uint64_t)D, 0);
@@ -477,14 +477,21 @@ static void load_aed(tstt_model *m) {
 static tstt_model *init(tstt_model *m, int flags) {
     const uint8_t *b = m->base;
     m->flags = flags;
-    m->pad_reflect = 1; /* v1/v2 files are all NeMo-reflect; the v3 AED loader overrides from aed.cfg */
+    m->pad_reflect = 1; /* v1/v2 files are all NeMo-reflect; the v4 AED loader overrides from aed.cfg */
     m->sub_silu = 0;   /* v1/v2 subsampling activates with ReLU; cohere_v2 uses SiLU (set in load_aed) */
     m->k = tstt_pick_kernels(flags);
     if (m->size < HDR_SIZE || memcmp(b, "TSTT", 4) != 0) { LOG_ERR("tstt: bad magic or truncated header\n"); tstt_free(m); return NULL; }
     uint32_t hdr[18];
     memcpy(hdr, b + 4, sizeof hdr);
-    if (hdr[0] != VER_CTC && hdr[0] != VER_TDT && hdr[0] != VER_AED) {
-        LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL;
+    if (hdr[0] != VER_CTC && hdr[0] != VER_TDT && hdr[0] != VER_AED_PACKED) {
+        if (hdr[0] == VER_AED)
+            /* Format v3 (the port's first cut) lived for a day: separate gate/up + a runtime 0.5 on the
+             * macaron branch, versus rev 4's packed gate||up and the 0.5 folded at convert time. The
+             * tensor map is incompatible and no reader distinguishes them: reconvert. */
+            LOG_ERR("tstt: format v3 cohere_v2 files are superseded; reconvert with tools/convert_cohere.py\n");
+        else
+            LOG_ERR("tstt: unsupported version %u\n", hdr[0]);
+        tstt_free(m); return NULL;
     }
     m->version = (int)hdr[0];
     if (hdr[1] < 1 || hdr[1] > (m->size - HDR_SIZE) / sizeof(tdir_t)) { LOG_ERR("tstt: bad tensor count %u\n", hdr[1]); tstt_free(m); return NULL; }
@@ -497,7 +504,7 @@ static tstt_model *init(tstt_model *m, int flags) {
     m->tH = (int)hp[14]; m->tJ = (int)hp[15];
     /* version 1: CTC head only (hp[14] = hp[15] = 0); version 2: also a TDT head with hidden sizes hp[14], hp[15] */
     const int tdt_ok = hdr[0] == VER_TDT ? hp[14] >= 16 && hp[14] <= 4096 && hp[14] % 16 == 0 && hp[15] >= 16 && hp[15] <= 4096 && hp[15] % 16 == 0
-                     : hp[14] == 0 && hp[15] == 0; /* CTC-only v1 and AED v3 carry no TDT head */
+                     : hp[14] == 0 && hp[15] == 0; /* CTC-only v1 and AED v4 carry no TDT head */
     const int sub_ok = hp[13] == SUB_STRIDING ? hp[11] == hp[1]
                      : hp[13] == SUB_DW_STRIDING && hp[11] >= 16 && hp[11] <= 4096 && hp[11] % 16 == 0;
     if (!sub_ok || !tdt_ok || hp[0] < 1 || hp[0] > MAXL || hp[1] < 4 || hp[1] > 4096 || hp[1] % 4 || hp[2] < 1 || hp[2] > hp[1] ||
@@ -545,9 +552,10 @@ static tstt_model *init(tstt_model *m, int flags) {
 #else
     m->no_wsum = m->tH && !(flags & TSTT_FLAG_CTC); /* TDT decoding: the CTC head is not used */
 #endif
-    if (m->version == VER_AED) {
-        /* cohere_v2: no CTC matrix and no TDT head; the encoder blocks, AED decoder and prompt config all
-         * come from load_aed. The shared front-end / subsampling tensors above are already loaded. */
+    if (m->version == VER_AED_PACKED) {
+        /* cohere_v2 rev 4: no CTC matrix and no TDT head; the encoder blocks, AED decoder and prompt
+         * config all come from load_aed. The shared front-end / subsampling tensors above are already
+         * loaded. */
         m->aed = 1;
         m->no_wsum = 0;
         load_aed(m);

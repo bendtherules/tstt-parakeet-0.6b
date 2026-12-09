@@ -1,4 +1,4 @@
-/* cohere_v2 (format version 3): the encoder-decoder path. Encoder = FastConformer-style blocks with RMSNorm,
+/* cohere_v2 (format version 4): the encoder-decoder path. Encoder = FastConformer-style blocks with RMSNorm,
  * SwiGLU macaron FFNs, RoPE attention with per-head q/k norm, and the conv module tstt already runs for parakeet
  * (BatchNorm folded at convert time). Decoder = pre-RMSNorm GQA transformer over the encoder output with a tied
  * head; greedy decoding, prompt = prefix ids + style token + language token (reference model.cpp).
@@ -265,55 +265,40 @@ static void cdw_rows(void *a, int t0, int t1) {
     (j->u8 ? j->m->k->quantize_rows_u8 : j->m->k->quantize_rows)(o, t1 - t0, d, j->q->xq + (size_t)t0 * d, j->q->xs + t0);
 }
 
-/* silu(gate) * up from two SEPARATE [T][d] buffers. The packed-layout kernel swiglu reads a single [T][2d]
- * tensor, but the two projections are separate GEMM outputs, so this elementwise twin runs over the disjoint
- * buffers. Scalar tstt_fexp = the kernels' scalar tail bit for bit (tested in test_kernels), so values match
- * the packed kernel exactly. */
-static void csw2_rows(void *a, int i0, int i1) {
-    void **s = (void **)a;
-    const float *g = (const float *)s[0], *u = (const float *)s[1];
-    float *o = (float *)s[2];
-    for (int i = i0; i < i1; i++) o[i] = (g[i] / (1.f + tstt_fexp(-g[i]))) * u[i];
-}
-static void cswiglu2(const tstt_model *m, tstt_state *st, const float *g, const float *u, int T, int d, float *out) {
-    void *s[3] = {(void *)g, (void *)u, (void *)out};
-    tstt_parallel_for(st->ctx.pool, (size_t)T * d, 8, 1 << 14, csw2_rows, s);
-}
-
 /* ------------------------------------------------------------------ one encoder block (encoder.cpp, in order) */
-/* x += 0.5*FFN1(RMSNorm(x)); x += attn(RMSNorm(x)); x += conv(RMSNorm(x)); x += 0.5*FFN2(RMSNorm(x)). No
- * per-block output norm. The 0.5 multiplies the down output (the reference scales the residual branch). */
-static void enc_ffn(const tstt_model *m, tstt_state *st, const float *gain, const lin_t *gate, const lin_t *up,
-                    const lin_t *down, float *x, int T, float *h, float *g, float *u, float *sw, float *tmp,
-                    int li, const char *tag) {
+/* x += FFN1(RMSNorm(x)); x += attn(RMSNorm(x)); x += conv(RMSNorm(x)); x += FFN2(RMSNorm(x)). No per-block
+ * output norm. Rev 4 (docs/COHERE-TSTT-FORMAT.md): the macaron 0.5 is folded into down's weights/bias at
+ * convert time (fold 3), so the down GEMM adds its branch straight into the residual through gemm_ex's acc
+ * epilogue - the same fused-residual path parakeet's FFN always used. */
+static void enc_ffn(const tstt_model *m, tstt_state *st, const float *gain, const lin_t *gu, const lin_t *down,
+                    float *x, int T, float *h, float *g, float *sw, float *tmp, int li, const char *tag) {
     const int d = m->d;
     char nm[32];
     m->k->rmsnorm(x, T, d, gain, m->enc_eps, h);
     snprintf(nm, sizeof nm, "b%d.%s.norm", li, tag);
     cdump(m, nm, h, (size_t)T * d);
-    {
-        const mat_t *W[2] = {&gate->w, &up->w};
-        const float *B[2] = {gate->b, up->b};
-        float *Y[2] = {g, u};
-        if (tstt_gemm_multi(&st->ctx, 2, W, B, h, T, Y)) { st->err = 1; return; }
-    }
-    cswiglu2(m, st, g, u, T, m->dff, sw); /* silu(gate) * up from the two GEMM outputs */
+    /* One GEMM over the packed [2*dff][d] rows (gate rows above up rows), then the table's packed-layout
+     * swiglu kernel: silu(gate) * up. Bit-identical to the old two-GEMM + scalar path: the same quantized
+     * X, the same weights, and the scalar silu tail equals the vector kernel (test_kernels). */
+    if (tstt_gemm(&st->ctx, &gu->w, gu->b, h, T, g)) { st->err = 1; return; }
+    m->k->swiglu(g, T, m->dff, sw);
     snprintf(nm, sizeof nm, "b%d.%s.sw", li, tag);
     cdump(m, nm, sw, (size_t)T * m->dff);
-    if (tstt_gemm(&st->ctx, &down->w, down->b, sw, T, tmp)) { st->err = 1; return; }
+    /* tmp dumps the whole folded branch (already the reference's 0.5 * down output); gemm_ex folds it
+     * into x column block by column block - the same per-element add the separate pass performed. */
+    if (tstt_gemm_ex(&st->ctx, &down->w, down->b, sw, NULL, T, tmp, x)) { st->err = 1; return; }
     snprintf(nm, sizeof nm, "b%d.%s.out", li, tag);
     cdump(m, nm, tmp, (size_t)T * d);
-    for (int i = 0; i < (size_t)T * d; i++) x[i] += 0.5f * tmp[i];
     snprintf(nm, sizeof nm, "b%d.%s.xpost", li, tag);
     cdump(m, nm, x, (size_t)T * d);
 }
 
 static void enc_block(const tstt_model *m, tstt_state *st, const clayer_t *l, int li, int T, const float *cos_t,
                       const float *sin_t, float *x, float *h, float *wq, float *wk, float *wv, float *att,
-                      float *big, float *gu[2], float *sw, float *cglu, float *cout, float *tmp,
+                      float *big, float *gu, float *sw, float *cglu, float *cout, float *tmp,
                       chead_t *hb, cblk_t *bb, float *zeros, tstt_ctx *tctx) {
     const int d = m->d, H = m->H;
-    enc_ffn(m, st, l->nff1, &l->gate1, &l->up1, &l->down1, x, T, h, gu[0], gu[1], sw, tmp, li, "ff1");
+    enc_ffn(m, st, l->nff1, &l->gu1, &l->down1, x, T, h, gu, sw, tmp, li, "ff1");
 
     /* attention: q, k, v one shared-quantization job; per-head norm + rope; (head, block) tasks; x += o(att). */
     {
@@ -403,7 +388,7 @@ static void enc_block(const tstt_model *m, tstt_state *st, const clayer_t *l, in
         }
     }
 
-    enc_ffn(m, st, l->nff2, &l->gate2, &l->up2, &l->down2, x, T, h, gu[0], gu[1], sw, tmp, li, "ff2");
+    enc_ffn(m, st, l->nff2, &l->gu2, &l->down2, x, T, h, gu, sw, tmp, li, "ff2");
 }
 
 /* ------------------------------------------------------------------ cross-attention cache (decoder.cpp build_cross_kv) */
@@ -435,7 +420,7 @@ static void ccross_vmat(const tstt_model *m, const ccross_t *c, int hd, int Tp, 
 /* Build every layer's cross cache from e [T][D]. Serial over layers; the two GEMMs per layer are threaded. */
 static void ccross_build(const tstt_model *m, tstt_state *st, const float *e, int T, ccross_t *cr,
                          float *kall, float *vall, float *gk, float *gv) {
-    const int D = m->D, H = m->dH, hd = m->dhd, qk = H * hd;
+    const int H = m->dH, hd = m->dhd, qk = H * hd;
     const int kw = (hd + 15) & ~15, Tp = (T + 15) & ~15;
     for (int l = 0; l < m->dl && !st->err; l++) {
         const cdec_t *dl = &m->CD[l];
@@ -483,7 +468,7 @@ static void mat_row_f32(const mat_t *w, int row, float *dst) {
         const int8_t *q = w->q + (size_t)row * K;
         const float *s = w->s + (size_t)row * (K / w->G); /* per-channel: one scale per row */
         for (int i = 0; i < K; i++) dst[i] = q[i] * s[i / w->G];
-    } else for (int i = 0; i < K; i++) dst[i] = 0.f; /* no f16 in v3 files (converter writes f32 or q8) */
+    } else for (int i = 0; i < K; i++) dst[i] = 0.f; /* no f16 in cohere files (converter writes f32 or q8) */
 }
 
 /* Decoder block for M rows at positions p0..p0+M-1 (prefill M = prompt length, then M = 1 steps). x is [M][D],
@@ -492,7 +477,7 @@ static void mat_row_f32(const mat_t *w, int row, float *dst) {
  * means "all keys valid" but the kernel always reads its bias row). */
 static int cdec_block(const tstt_model *m, tstt_state *st, const cdec_t *l, cself_t *cs, const ccross_t *cr,
                       int layer, int M, int p0, int T_enc, float *x, float *h, float *wq, float *wk, float *wv,
-                      float *big, float *gu[2], float *sw, float *tmp, float *qg, float *S, float *A, float *Amask,
+                      float *big, float *gu, float *sw, float *tmp, float *qg, float *S, float *A, float *Amask,
                       float *row, const float *rope_cos, const float *rope_sin, float *zeros) {
     const int D = m->D, H = m->dH, Hkv = m->dHkv, hd = m->dhd, qk = H * hd, kv = Hkv * hd;
     const int kw = (hd + 15) & ~15;
@@ -601,15 +586,11 @@ static int cdec_block(const tstt_model *m, tstt_state *st, const cdec_t *l, csel
     if (tstt_gemm_ex(&st->ctx, &l->co.w, NULL, wq, NULL, M, tmp, x)) return -1;
     if (layer == 0 && M > 1 && m->dump_dir[0]) cdump(m, "dx2_0", x, (size_t)M * D);
 
-    /* MLP: down(swiglu(gate, up)) - no biases, the two GEMMs share the normed rows. */
+    /* MLP: down(swiglu(gate, up)) - bias-free; rev 4 packs gate||up into ONE [2*ddff][D] GEMM, so the
+     * table's packed-layout swiglu replaces the scalar twin - the encoder FFN's path exactly. */
     m->k->rmsnorm(x, M, D, l->nf, m->dec_eps, h);
-    {
-        const mat_t *W[2] = {&l->fg.w, &l->fu.w};
-        const float *NB[2] = {NULL, NULL};
-        float *Y[2] = {gu[0], gu[1]};
-        if (tstt_gemm_multi(&st->ctx, 2, W, NB, h, M, Y)) return -1;
-    }
-    cswiglu2(m, st, gu[0], gu[1], M, m->ddff, sw);
+    if (tstt_gemm(&st->ctx, &l->fgu.w, NULL, h, M, gu)) return -1;
+    m->k->swiglu(gu, M, m->ddff, sw);
     if (tstt_gemm_ex(&st->ctx, &l->fd.w, NULL, sw, NULL, M, tmp, x)) return -1;
     return 0;
 }
@@ -667,7 +648,6 @@ int tstt_cohere_state(const tstt_model *m, tstt_state *st, const float *audio, i
     const int Tp = (T + 15) & ~15, kwe = (hd + 15) & ~15, kwd = (dhd + 15) & ~15;
     const int maxpos = m->gen_max < m->dmaxpos ? m->gen_max : m->dmaxpos;
     const int F1 = (m->nmel - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1, C = m->C;
-    const int nblk = (T + CQB - 1) / CQB;
     const size_t F = sizeof(float);
 
     /* arena: subsampling scratch overlays the mel region (like model.c), the rest is carved in order */
@@ -677,7 +657,7 @@ int tstt_cohere_state(const tstt_model *m, tstt_state *st, const float *audio, i
     size_t enc = 0;
     enc += CAL((size_t)T * d * F) * 8;                /* x, h, wq, wk, wv, att, cglu, cout */
     enc += CAL((size_t)T * 2 * d * F);                /* big (conv pw1) */
-    enc += CAL((size_t)T * dff * F) * 3;              /* gu[0], gu[1], sw */
+    enc += CAL((size_t)T * 2 * dff * F) + CAL((size_t)T * dff * F); /* packed gate||up, swiglu out */
     enc += CAL((size_t)T * d * F);                    /* tmp */
     enc += CAL((size_t)T * hd * F) * 2;               /* rope cos/sin */
     enc += CAL((size_t)Tp * F);                       /* zeros */
@@ -703,7 +683,7 @@ int tstt_cohere_state(const tstt_model *m, tstt_state *st, const float *audio, i
                                  : CAL((size_t)maxpos * kwd * F)) + CAL((size_t)maxpos * dhd * F);
         total += CAL((size_t)CPM * D * F) * 3 + CAL((size_t)CPM * qk * F) * 3; /* xd, h, tmp_d, wq, wk, wv */
         total += CAL((size_t)CPM * kwd * F) + CAL((size_t)CPM * maxpos * F) * 2 + CAL((size_t)CPM * CPM * F);
-        total += CAL((size_t)CPM * dhd * F) + CAL((size_t)CPM * ddff * F) * 3 + CAL((size_t)kwd * F);
+        total += CAL((size_t)CPM * dhd * F) + CAL((size_t)CPM * 2 * ddff * F) + CAL((size_t)CPM * ddff * F) + CAL((size_t)kwd * F);
         total += CAL((size_t)maxpos * dhd * F) * 2 + CAL((size_t)(maxpos > T ? maxpos : T) * F);
         total += CAL((size_t)V * F) + CAL((size_t)CPM * 4);
     }
@@ -753,7 +733,7 @@ int tstt_cohere_state(const tstt_model *m, tstt_state *st, const float *audio, i
     float *cglu = (float *)ccarve(&ap, CAL((size_t)T * d * F));
     float *cout = (float *)ccarve(&ap, CAL((size_t)T * d * F));
     float *big = (float *)ccarve(&ap, CAL((size_t)T * 2 * d * F));
-    float *gu0 = (float *)ccarve(&ap, CAL((size_t)T * dff * F)), *gu1 = (float *)ccarve(&ap, CAL((size_t)T * dff * F));
+    float *gu = (float *)ccarve(&ap, CAL((size_t)T * 2 * dff * F)); /* packed gate||up rows above up rows */
     float *sw = (float *)ccarve(&ap, CAL((size_t)T * dff * F));
     float *tmp = (float *)ccarve(&ap, CAL((size_t)T * d * F));
     float *cos_t = (float *)ccarve(&ap, CAL((size_t)T * hd * F)), *sin_t = (float *)ccarve(&ap, CAL((size_t)T * hd * F));
@@ -780,7 +760,6 @@ int tstt_cohere_state(const tstt_model *m, tstt_state *st, const float *audio, i
         bb[i].A = (float *)ccarve(&ap, CAL((size_t)CQB * Tp * F));
         bb[i].O = (float *)ccarve(&ap, CAL((size_t)CQB * hd * F));
     }
-    float *gu[2] = {gu0, gu1};
     rope_build(m->enc_theta, hd, T, cos_t, sin_t);
     {
         char nm[16];
@@ -850,7 +829,7 @@ int tstt_cohere_state(const tstt_model *m, tstt_state *st, const float *audio, i
     float *Sd = (float *)ccarve(&ap, CAL((size_t)CPM * maxpos * F)), *Ad = (float *)ccarve(&ap, CAL((size_t)CPM * maxpos * F));
     float *Amask = (float *)ccarve(&ap, CAL((size_t)CPM * CPM * F));
     float *bigd = (float *)ccarve(&ap, CAL((size_t)CPM * dhd * F));
-    float *fg0 = (float *)ccarve(&ap, CAL((size_t)CPM * ddff * F)), *fg1 = (float *)ccarve(&ap, CAL((size_t)CPM * ddff * F));
+    float *dgu = (float *)ccarve(&ap, CAL((size_t)CPM * 2 * ddff * F)); /* packed gate||up rows */
     float *swd = (float *)ccarve(&ap, CAL((size_t)CPM * ddff * F));
     float *row = (float *)ccarve(&ap, CAL((size_t)kwd * F));
     float *cos_d = (float *)ccarve(&ap, CAL((size_t)maxpos * dhd * F)), *sin_d = (float *)ccarve(&ap, CAL((size_t)maxpos * dhd * F));
@@ -870,7 +849,6 @@ int tstt_cohere_state(const tstt_model *m, tstt_state *st, const float *audio, i
     cdump(m, "demb", xd, (size_t)np * D);
     for (int r = 0; r < np; r++)
         for (int kk = 0; kk < np; kk++) Amask[(size_t)r * np + kk] = kk <= r ? 0.f : -INFINITY;
-    float *dgu[2] = {fg0, fg1};
     for (int l = 0; l < dl && !st->err; l++) {
         if (cdec_block(m, st, &m->CD[l], cs, cr, l, np, 0, T, xd, hd_, wqd, wkd, wvd, bigd, dgu, swd, tmpd, qgd,
                        Sd, Ad, Amask, row, cos_d, sin_d, zeros_d))

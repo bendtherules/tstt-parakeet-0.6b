@@ -179,6 +179,58 @@ pieces into the vocab so they decode as nothing.
   12; transcribe.cpp Q8_0 0.089 @ 4, 0.044 @ 12. ~1.5x at phone-like thread counts.
 - **Phase 6 (phone):** pending - aarch64 CLI built (build-android/tstt, dotprod+fp16 tables).
 
+## Phase 8 — format rev 4: packed SwiGLU gate||up + folded macaron 0.5 (the honesty pass)
+
+The v1 decoder kept two runtime leftovers parakeet never had: separate gate/up GEMMs read
+by a **scalar** swiglu twin, and a runtime `x += 0.5*out` residual pass. Both turned out
+to be convert-time problems, so format rev 4 removes them (contract: docs/
+COHERE-TSTT-FORMAT.md):
+
+- converter: `l{i}.ff{1,2}.gu.w/.b` = vstack(gate, up) as ONE [2*dff][d] GEMM with the
+  biases stacked the same way; `d{i}.fgu.w` likewise for the decoder MLP; and the macaron
+  0.5 folded into each FFN's down weights AND bias (fold 3 - exact through per-channel
+  int8: halving a row halves its scale, so the int8 codes do not move).
+- engine: half the FFN GEMMs, the table's packed-layout `swiglu` kernel (the same SIMD
+  pointwise path the parakeet FFN uses), and the down GEMM folding its branch into the
+  residual via gemm_ex's `acc` epilogue. Format v3 files are refused at load
+  ("superseded; reconvert") - v3 lived one day, the tensor map is incompatible, and no
+  released reader ever distinguished the two. v1/v2 parakeet files untouched.
+
+Gates (q8, dispatched builds, this EPYC):
+- transcripts v3-q8 engine vs v4-q8 engine: **byte-identical** on both gate clips
+  (30 + 745 words, [tstt]-stripped) - so the Phase 4/5 parity gates carry over by
+  transcript identity.
+- v4 q8 vs v4 f32: 0 word differences on the same clips.
+- test_kernels 7,455 checks / 0 failures (includes the pre-existing "avx2 f32 GEMM
+  differs (rounding)" info); robustness suite ALL PASSED (loader corpus + mutations,
+  threads bit-identity -t 1/2/3, serve, segmenter 21/21).
+- dump chain: byte-identical through b0.ff1.norm; first divergence <= 1 ulp at the first
+  packed-GEMM/swiglu site, compounding through int8 attention to ~1e-2 abs at block 23
+  - the same fp-noise class the 0.86% reference gate was defined over. The scalar
+  reference build cannot isolate this (its table-level rounding differs from the
+  dispatched build on its own), so the origin is recorded as "packed path, lane-agnostic".
+
+Speed, paired A/B on the Phase 5 clips (chunk 20 s where chunked):
+
+| clip | threads | v3 RTF | v4 RTF | compute |
+|---|---|---|---|---|
+| 10 s single pass | 4 | 0.0724 | 0.0602 | 1.20x |
+| 306 s | 4 | 0.0478 | 0.0439 | 1.09x |
+| 306 s | 12 | 0.0216 | 0.0200 | 1.08x |
+
+Ablation (same v4 file, fold de-fused into a separate add pass): SHORT 0.0650,
+LONG 4t 0.0445, LONG 12t 0.0201 - **pack** is the short-utterance win (the scalar twin
+was the per-utterance tax), the **fused residual** adds 5-7% on short audio and ~1%
+amortized at long load.
+
+Against Parakeet 0.6B (tstt, same box) nano now wins everywhere: short 0.0602 vs 0.0657,
+306 s 0.0439 vs 0.0529 (4t), 0.0200 vs 0.0278 (12t).
+
+Remaining ledger, deliberate and documented: decoder self-attention AV stays f32 scalar
+over the growing cache (O(pos*hd) per step), `conv0_lin` scalar twin (~1%), the unfused
+silu pass on the f32-weight pw2 path. Everything else about the cohere path is now
+structurally the parakeet path - packed FFN, fused residual, SIMD pointwise.
+
 ## Porting notes for the next family (beyond docs/tstt-efficiency-notes)
 
 - A dump-bisect harness (TRANSCRIBE_DUMP_DIR on the reference, --dump on tstt, numpy in the
