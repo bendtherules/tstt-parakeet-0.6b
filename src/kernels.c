@@ -538,6 +538,101 @@ static void glu(const float *x, int T, int d, float *out) {
     }
 }
 
+/* RMSNorm (cohere_v2): out[m][k] = x[m][k] * rsqrt(mean(x[m]^2) + eps) * g[k], over M rows of D. g is required (the
+ * reference has gain-only norms); eps is a parameter (2.44e-10 here, unlike layernorm's fixed 1e-5). D % 4 == 0.
+ * Same four-accumulator reduction order as layernorm, so the same inter-table result guarantees. */
+static void rmsnorm(const float *x, int M, int D, const float *g, float eps, float *out) {
+    for (int m = 0; m < M; m++) {
+        const float *r = x + (size_t)m * D;
+        float *o = out + (size_t)m * D;
+        float ss;
+        if (D % 4 == 0) {
+            vf s0 = vf_zero(), s1 = vf_zero(), s2 = vf_zero(), s3 = vf_zero();
+            int k = 0;
+#ifdef TSTT_X86_256
+            __m256 y01 = _mm256_setzero_ps(), y23 = y01;
+            for (; k + 16 <= D; k += 16) {
+                const __m256 a = _mm256_loadu_ps(r + k), b = _mm256_loadu_ps(r + k + 8);
+                y01 = _mm256_fmadd_ps(a, a, y01);
+                y23 = _mm256_fmadd_ps(b, b, y23);
+            }
+            s0 = _mm256_castps256_ps128(y01), s1 = _mm256_extractf128_ps(y01, 1);
+            s2 = _mm256_castps256_ps128(y23), s3 = _mm256_extractf128_ps(y23, 1);
+#else
+            for (; k + 16 <= D; k += 16) {
+                const vf a = vf_load(r + k), b = vf_load(r + k + 4), c2 = vf_load(r + k + 8), d2 = vf_load(r + k + 12);
+                s0 = vf_fma(s0, a, a); s1 = vf_fma(s1, b, b); s2 = vf_fma(s2, c2, c2); s3 = vf_fma(s3, d2, d2);
+            }
+#endif
+            for (; k < D; k += 4) { const vf a = vf_load(r + k); s0 = vf_fma(s0, a, a); }
+            ss = vf_sum(vf_add(vf_add(s0, s1), vf_add(s2, s3)));
+            const float inv = 1.f / sqrtf(ss / D + eps);
+            k = 0;
+#ifdef TSTT_X86_256
+            {
+                const __m256 yi = _mm256_set1_ps(inv);
+                for (; k + 8 <= D; k += 8)
+                    _mm256_storeu_ps(o + k, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(r + k), yi), _mm256_loadu_ps(g + k)));
+            }
+#endif
+            for (; k < D; k += 4) vf_store(o + k, vf_mul(vf_mul_s(vf_load(r + k), inv), vf_load(g + k)));
+            continue;
+        }
+        ss = 0.f;
+        for (int k = 0; k < D; k++) ss += r[k] * r[k];
+        const float inv = 1.f / sqrtf(ss / D + eps);
+        for (int k = 0; k < D; k++) o[k] = r[k] * inv * g[k];
+    }
+}
+
+/* SwiGLU (cohere_v2 FFN / decoder MLP): out[t][c] = silu(x[t][c]) * x[t][d + c] for c < d, the fused gate||up
+ * halves of one GEMM output (the reference's ggml_swiglu / silu(gate) * up). Same elementwise ops as silu(), so
+ * the same values as silu() followed by a multiply; d = 1 falls to the scalar tail like glu's. */
+static void swiglu(const float *x, int T, int d, float *out) {
+    const vf one = vf_set1(1.f), zero = vf_zero();
+    for (int t = 0; t < T; t++) {
+        const float *r = x + (size_t)t * 2 * d;
+        float *o = out + (size_t)t * d;
+        int c = 0;
+#ifdef TSTT_X86_256
+        {
+            const __m256 one8 = _mm256_set1_ps(1.f), zero8 = _mm256_setzero_ps();
+            for (; c + 8 <= d; c += 8) {
+                const __m256 gt = _mm256_loadu_ps(r + c), up = _mm256_loadu_ps(r + d + c);
+                _mm256_storeu_ps(o + c, _mm256_mul_ps(_mm256_div_ps(gt, _mm256_add_ps(one8, vf8_exp(_mm256_sub_ps(zero8, gt)))), up));
+            }
+        }
+#endif
+        for (; c + 4 <= d; c += 4) {
+            const vf gt = vf_load(r + c), up = vf_load(r + d + c);
+            vf_store(o + c, vf_mul(vf_div(gt, vf_add(one, vf_exp(vf_sub(zero, gt)))), up));
+        }
+        for (; c < d; c++) o[c] = (r[c] / (1.f + tstt_fexp(-r[c]))) * r[d + c];
+    }
+}
+
+/* NEOX RoPE (cohere_v2 encoder + decoder attention): rows [M][H*hd] are M positions of H heads x hd, cos/sin are
+ * [M][hd] with the reference's cat(freqs, freqs) duplication (cos[j + hd/2] == cos[j]):
+ *   out[m][h*hd + j]        = x[j]*cos[j] - x[j+half]*sin[j]
+ *   out[m][h*hd + j + half] = x[j+half]*cos[j] + x[j]*sin[j]
+ * Each (j, j+half) pair is read before it is written, so out may alias x. Scalar on purpose: the pairwise
+ * dependency defeats auto-vectorization, and the op is <1% of encoder FLOPs, identical in every table. */
+static void rope(const float *x, int M, int H, int hd, const float *cos, const float *sin, float *out) {
+    const int half = hd / 2;
+    for (int m = 0; m < M; m++) {
+        const float *cs = cos + (size_t)m * hd, *sn = sin + (size_t)m * hd;
+        for (int h = 0; h < H; h++) {
+            const float *r = x + (size_t)m * (size_t)H * hd + (size_t)h * hd;
+            float *o = out + (size_t)m * (size_t)H * hd + (size_t)h * hd;
+            for (int j = 0; j < half; j++) {
+                const float x1 = r[j], x2 = r[j + half], cj = cs[j], sj = sn[j];
+                o[j] = x1 * cj - x2 * sj;
+                o[j + half] = x2 * cj + x1 * sj;
+            }
+        }
+    }
+}
+
 #ifdef TSTT_X86_256
 /* 8 lanes; the exp sum keeps the 4-lane version's two accumulators as the ymm halves [s0 | s1], and the maximum is
  * order-independent, so the result is the 4-lane version's bit for bit */
@@ -957,13 +1052,13 @@ extern void tstt_gemm_f16_neon(const mat_t *W, const float *bias, const uint16_t
 extern void tstt_to_f16_neon(const float *x, int n, uint16_t *out);
 const tstt_kernels tstt_kernels_neon = {"neon", GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
                                         glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
-                                        quantize_rows_u8, LSTM_CELL};
+                                        quantize_rows_u8, LSTM_CELL, rmsnorm, swiglu, rope};
 const tstt_kernels tstt_kernels_dotprod = {"neon+dotprod", GEMM_F32, tstt_gemm_q8_sdot, quantize_rows, layernorm, silu,
                                            glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
-                                           quantize_rows_u8, LSTM_CELL};
+                                           quantize_rows_u8, LSTM_CELL, rmsnorm, swiglu, rope};
 const tstt_kernels tstt_kernels_fp16 = {"neon+dotprod+fp16", GEMM_F32, tstt_gemm_q8_sdot, quantize_rows, layernorm, silu,
                                         glu, softmax_add, dwconv, add, tstt_gemm_f16_neon, tstt_to_f16_neon, conv0, dw3x3s2,
-                                        NULL, q4_row, quantize_rows_u8, LSTM_CELL};
+                                        NULL, q4_row, quantize_rows_u8, LSTM_CELL, rmsnorm, swiglu, rope};
 #elif defined(TSTT_EMIT_X86_VNNI_TABLE)
 /* Modular x86-64 dispatch: AVX2 elementwise/f32/quantize/conv/q4/lstm compiled ONCE; AVX-VNNI int8 GEMMs live in
  * kernels_x86_vnni.c. */
@@ -971,12 +1066,12 @@ extern void tstt_gemm_q8_vnni(const mat_t *W, const float *bias, const int8_t *X
 extern void tstt_gemm_q8u_vnni(const mat_t *W, const float *bias, const uint8_t *X, const float *xs, int M, float *Y, int n0, int n1);
 const tstt_kernels tstt_kernels_avx2 = {"avx2", GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
                                         glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
-                                        quantize_rows_u8, LSTM_CELL};
+                                        quantize_rows_u8, LSTM_CELL, rmsnorm, swiglu, rope};
 const tstt_kernels tstt_kernels_vnni = {"avx2+vnni", GEMM_F32, tstt_gemm_q8_vnni, quantize_rows, layernorm, silu,
                                         glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, tstt_gemm_q8u_vnni, q4_row,
-                                        quantize_rows_u8, LSTM_CELL};
+                                        quantize_rows_u8, LSTM_CELL, rmsnorm, swiglu, rope};
 #else
 const tstt_kernels TSTT_KNAME = {TSTT_SIMD_NAME, GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
                                  glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
-                                 quantize_rows_u8, LSTM_CELL};
+                                 quantize_rows_u8, LSTM_CELL, rmsnorm, swiglu, rope};
 #endif

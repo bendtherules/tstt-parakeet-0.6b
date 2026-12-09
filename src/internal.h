@@ -105,6 +105,14 @@ typedef struct tstt_kernels {
     /* TDT prediction LSTM cell on the table's exp (TSTT_FLAG_FAST_LSTM; model.c uses libm expf / tanhf otherwise):
      * gates [4H] (i, f, g, o) -> c, h [H] updated in place */
     void (*lstm_cell)(const float *gates, float *c, float *h, int H);
+    /* cohere_v2 (format version 3): RMSNorm over M rows of D — out[m][k] = x[m][k] * rsqrt(mean(x[m]^2) + eps) * g[k].
+     * g is required (gain-only norms), eps is a parameter. D % 4 == 0. Same four-accumulator order as layernorm. */
+    void (*rmsnorm)(const float *x, int M, int D, const float *g, float eps, float *out);
+    /* cohere_v2: out[t][c] = silu(x[t][c]) * x[t][d + c], c < d — the fused gate||up halves of one GEMM output. */
+    void (*swiglu)(const float *x, int T, int d, float *out);
+    /* cohere_v2: NEOX RoPE over [M][H*hd] rows; cos/sin [M][hd] with the cat(freqs,freqs) duplication. out may
+     * alias x (each (j, j+hd/2) pair is read before it is written). Scalar in every table (not compute-bound). */
+    void (*rope)(const float *x, int M, int H, int hd, const float *cos, const float *sin, float *out);
 } tstt_kernels;
 
 extern const tstt_kernels tstt_kernels_default; /* single-ISA builds */

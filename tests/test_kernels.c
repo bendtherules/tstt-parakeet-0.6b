@@ -554,6 +554,94 @@ static void t_cross(const tstt_kernels *k) {
     free(X); free(W); free(Y0); free(Y1);
 }
 
+/* cohere_v2 kernels: rmsnorm / swiglu / rope against double references, plus the vector-vs-scalar-tail and
+ * alias contracts. rmsnorm: every D the engine calls (768 rows of the encoder, 96/128 per-head q/k) and the
+ * D % 4 != 0 scalar path. rope: the alias guarantee the decoder relies on (q/k normed in place). */
+static void t_cohere_ops(const tstt_kernels *k) {
+    /* rmsnorm */
+    {
+        const int Ds[] = {768, 128, 96, 12, 5};
+        double worst = 0;
+        for (unsigned di = 0; di < sizeof Ds / sizeof *Ds; di++) {
+            const int D = Ds[di], M = 7;
+            float *x = malloc(sizeof(float) * M * D), *g = malloc(sizeof(float) * D), *o = malloc(sizeof(float) * M * D);
+            for (int i = 0; i < M * D; i++) x[i] = frand(2);
+            for (int i = 0; i < D; i++) g[i] = 0.5f + frand(1);
+            const float eps = 2.4414062e-10f;
+            k->rmsnorm(x, M, D, g, eps, o);
+            for (int m = 0; m < M; m++) {
+                double ss = 0;
+                for (int i = 0; i < D; i++) ss += (double)x[(size_t)m * D + i] * x[(size_t)m * D + i];
+                const double inv = 1.0 / sqrt(ss / D + (double)eps);
+                for (int i = 0; i < D; i++) {
+                    const double ref = x[(size_t)m * D + i] * inv * g[i];
+                    const double e = fabs(o[(size_t)m * D + i] - ref) / (fabs(ref) + 1e-30);
+                    if (e > worst) worst = e;
+                }
+            }
+            free(x); free(g); free(o);
+        }
+        char what[96];
+        snprintf(what, sizeof what, "rmsnorm vs double reference, rel err %.2e", worst);
+        check(worst < 1e-6, k->name, what);
+    }
+    /* swiglu: vector (d = 8) must be bit-identical to the scalar tail (d = 1), and close to a double reference */
+    {
+        const int d = 8, T = 5;
+        float x[T * 16], o[T * 8], o1;
+        int ok = 1;
+        double worst = 0;
+        for (int t = 0; t < T; t++)
+            for (int j = 0; j < 16; j++) x[t * 16 + j] = -8.f + 16.f * frand(1);
+        k->swiglu(x, T, d, o);
+        for (int t = 0; t < T; t++)
+            for (int j = 0; j < 8; j++) {
+                float one[2] = {x[t * 16 + j], x[t * 16 + 8 + j]};
+                k->swiglu(one, 1, 1, &o1);
+                if (memcmp(&o1, &o[t * 8 + j], 4) != 0) ok = 0;
+                const double gate = x[t * 16 + j], up = x[t * 16 + 8 + j];
+                const double ref = gate / (1.0 + exp(-gate)) * up;
+                const double e = fabs(o[t * 8 + j] - ref) / (fabs(ref) + 1e-30);
+                if (ref != 0 && e > worst) worst = e;
+            }
+        check(ok, k->name, "swiglu: SIMD exp bit-identical to scalar exp");
+        char what[96];
+        snprintf(what, sizeof what, "swiglu vs double reference, rel err %.2e", worst);
+        check(worst < 1e-6, k->name, what);
+    }
+    /* rope: double reference + the alias guarantee */
+    {
+        const int M = 5, H = 3, hd = 8; /* hd/2 = 4: vectorizable widths hit both halves */
+        float x[M * H * hd], cosv[M * hd], sinv[M * hd], o[M * H * hd], oa[M * H * hd];
+        for (int i = 0; i < M * H * hd; i++) x[i] = frand(2);
+        for (int m = 0; m < M; m++)
+            for (int j = 0; j < hd / 2; j++) {
+                const float f = 0.1f * j;
+                cosv[m * hd + j] = cosv[m * hd + j + hd / 2] = (float)cos(f);
+                sinv[m * hd + j] = sinv[m * hd + j + hd / 2] = (float)sin(f);
+            }
+        k->rope(x, M, H, hd, cosv, sinv, o);
+        memcpy(oa, x, sizeof oa);
+        k->rope(oa, M, H, hd, cosv, sinv, oa); /* alias: must equal the out-of-place result */
+        int ok = memcmp(o, oa, sizeof oa) == 0;
+        double worst = 0;
+        for (int m = 0; m < M; m++)
+            for (int h = 0; h < H; h++)
+                for (int j = 0; j < hd / 2; j++) {
+                    const size_t b = (size_t)m * H * hd + (size_t)h * hd;
+                    const double x1 = x[b + j], x2 = x[b + j + hd / 2], cj = cosv[(size_t)m * hd + j], sj = sinv[(size_t)m * hd + j];
+                    const double r1 = x1 * cj - x2 * sj, r2 = x2 * cj + x1 * sj;
+                    const double e1 = fabs(o[b + j] - r1), e2 = fabs(o[b + j + hd / 2] - r2);
+                    if (e1 > worst) worst = e1;
+                    if (e2 > worst) worst = e2;
+                }
+        check(ok, k->name, "rope: alias-safe (in-place == out-of-place)");
+        char what[96];
+        snprintf(what, sizeof what, "rope vs double reference, abs err %.2e", worst);
+        check(worst < 1e-6, k->name, what);
+    }
+}
+
 int main(void) {
     const tstt_kernels *tabs[8];
     int n = 0;
@@ -563,6 +651,7 @@ int main(void) {
         const tstt_kernels *k = tabs[i];
         const int f0 = fails;
         t_gemm_f32(k); t_quantize(k); t_gemm_q8(k); t_exp_paths(k); t_softmax(k); t_layernorm(k); t_dwconv(k); t_add(k); t_invariance(k); t_subconv(k); t_q4_row(k); t_lstm(k);
+        t_cohere_ops(k);
         t_gemm_f16(k);
         t_cross(k);
         printf("%s [%s]: %s\n", fails == f0 ? "PASS" : "FAIL", k->name, fails == f0 ? "all kernel checks" : "see above");
