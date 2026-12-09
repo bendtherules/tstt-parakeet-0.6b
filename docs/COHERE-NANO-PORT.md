@@ -162,3 +162,31 @@ pieces into the vocab so they decode as nothing.
   until the port is judged done.
 - untalk integration (AsrEngine row, downloader, R2 upload) is a separate
   later decision — nothing in the app changes on this branch.
+
+## Phase results (measured)
+
+- **Phase 0 (frontend):** max 2.5e-3 vs the reference mel dump on the 10 s clip, uniform across
+  frames - rounding only. One flag added (`pad_mode` constant vs reflect), default unchanged.
+- **Phase 3 (encoder parity, f32):** all 24 blocks, final norm max 7.6e-4 - fp-order noise.
+- **Phase 4 (decoder + generation, f32 vs transcribe.cpp BF16, 4 private clips, --chunk-s 35):
+  17 edits / 1,976 words = 0.86% disagreement (gate <1%); the 10 s clip is word-perfect. The
+  residue is chunk-boundary policy (energy-dip cut vs the reference's 35 s + 5 s overlap), not
+  engine error. Single-pass decode truncates at the 512-token cap: long audio REQUIRES chunking
+  (the app segments per utterance anyway; CLI: --chunk-s 35).
+- **Phase 5 (q8, per-channel int8 + int8 attention + int8 tied head): 2 edits / 1,977 words
+  = 0.10% vs f32 (gate ~0); three clips bit-identical.
+- **Phase 5 (speed, this 12-core EPYC, no AVX-VNNI):** tstt q8 RTF 0.061 @ 4 threads, 0.042 @
+  12; transcribe.cpp Q8_0 0.089 @ 4, 0.044 @ 12. ~1.5x at phone-like thread counts.
+- **Phase 6 (phone):** pending - aarch64 CLI built (build-android/tstt, dotprod+fp16 tables).
+
+## Porting notes for the next family (beyond docs/tstt-efficiency-notes)
+
+- A dump-bisect harness (TRANSCRIBE_DUMP_DIR on the reference, --dump on tstt, numpy in the
+  middle) found 8 real bugs in a day; the numpy reconstruction step is what separated engine
+  bugs from parity-method noise every time.
+- Per-head QK-norm makes the usual 1/sqrt(dk) fold into q weights INERT (scale-invariant):
+  put the attention scale on the logits, once, in the engine.
+- Cross-attention A rows must land at the padded stride of the V^T GEMM (K % 16 == 0) with the
+  tail zeroed; a stride mismatch reads shifted windows for every row past 0.
+- GQA: k/v projection rows are [M][Hkv*hd]; the q stride does not apply to them.
+- The reference emits L+1 mel frames and zeros the last: reproduce that before subsampling.
