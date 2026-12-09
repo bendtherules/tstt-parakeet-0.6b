@@ -93,7 +93,11 @@ New engine code:
 Format: **version 3** (old readers reject by the existing version check —
 verified `hdr[0] != 1 && hdr[0] != 2`). Same 76-byte header, hparams carry
 the encoder side (L, d, H, dff, ksz, nmel, fft/hop/win, n_vocab, C,
-sub_type); hp[14]/hp[15] = 0 (no TDT). All decoder + prompt + tokenizer
+sub_type); hp[14]/hp[15] = 0 (no TDT). **Version 3 files carry no CTC
+matrix**: the loader branches on version — v1/v2 keep requiring
+`dec.w`/`dec.b` unchanged, v3 requires `vocab` + `aed.cfg` + the AED
+tensors instead (the CTC `dec` LIN load is skipped, TDT likewise). All
+decoder + prompt + tokenizer
 constants in one `aed.cfg` bytes blob (like `tdt.cfg`): version, dec
 layers/heads/kv-heads/D/d_ff/head_dim, rms_eps (f32), rope_theta (f32),
 dec_max_pos, start/eos/pad ids, gen_max_length, prompt prefix ids,
@@ -120,8 +124,10 @@ pieces into the vocab so they decode as nothing.
    (`TRANSCRIBE_DUMP_DIR`: enc.block.N.out, enc.final) and tstt's
    (`--dump`), compare. Gate: max |Δ| ≤ ~1e-3 relative on the 10 s clip
    (f32 everywhere, before any int8).
-4. **Decoder + generation parity** — transcripts vs transcribe.cpp Q8_0 on
-   the 4 private clips + `third_party/tstt/web/demo/dictation.m4a`.
+4. **Decoder + generation parity** — transcripts vs transcribe.cpp **BF16**
+   (download the 942 MB BF16 GGUF: the Q8_0 run is itself quantized, so a
+   word diff against it conflates my bugs with its quant noise) on the 4
+   private clips + `third_party/tstt/web/demo/dictation.m4a`.
    Gate: verbatim transcripts match modulo punctuation/casing
    (normalize + diff; expect ≥99% word agreement, fp order effects only).
 5. **Quantization** — q8 all GEMM weights + int8 attention + int8 head.
