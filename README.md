@@ -1,5 +1,7 @@
 > **This is a fork of [spelabs-ai/tstt](https://github.com/spelabs-ai/tstt).** It adds NVIDIA
-> **Parakeet TDT 0.6B v2** — 128-mel front end, two-layer prediction LSTM — and an Android arm64 build.
+> **Parakeet TDT 0.6B v2** — 128-mel front end, two-layer prediction LSTM — and **Cohere
+> Transcribe 2 Nano** — a 14-language, Apache-2.0 encoder-decoder on format version 4 — plus
+> an Android arm64 build.
 > [What changed ↓](#what-this-fork-adds) · [Converted model](https://github.com/bendtherules/tstt-parakeet-0.6b/releases/tag/parakeet-0.6b-v2)
 
 <p align="center">
@@ -36,6 +38,26 @@ checkpoint in the [`parakeet-0.6b-v2` release](https://github.com/bendtherules/t
 Measured on a Motorola Edge 50 Pro, 4 threads, int8: **RTF 0.057** (a minute of speech in ~3.4 s), ~722 MB
 peak RSS, and transcripts identical to the ggml q4_k build of the same checkpoint on 95 s of dictation
 (0 word edits).
+
+### Cohere Transcribe 2 Nano — the second model family (cohere_v2)
+
+A second model, and the first engine path that is not a CTC/TDT head: **Cohere Transcribe 2 Nano**
+(450M, 14 languages, **Apache-2.0**) is an encoder-decoder — FastConformer-style encoder, GQA
+transformer decoder, greedy autoregressive decoding against a tied 16k head. That added a new file
+format ([docs/COHERE-TSTT-FORMAT.md](docs/COHERE-TSTT-FORMAT.md)), the `src/aed.c` engine path, and a
+bounded decode loop with a pre-sized KV cache under the same static, zero-alloc rules older files
+already lived by. Format version 4 (current) packs each SwiGLU gate||up pair into ONE [2·dff]×d GEMM
+and folds the macaron 0.5 into the down weights at convert time — exact through per-channel int8 —
+so the FFN is structurally the parakeet one and needs no new kernels.
+
+- **Parity** vs `transcribe.cpp` BF16: 0.86% word disagreement over 1,976 words of real dictation;
+  int8 vs f32: 2 edits in 1,977; format-4 transcripts are byte-identical to the first cut's.
+- **Speed** (12-core EPYC x86, no AVX-VNNI, 4 threads): RTF 0.060 on a 10 s clip, 0.044 on 306 s
+  chunked — faster than the same engine running Parakeet 0.6B at every clip length (0.066 / 0.053),
+  and 1.5× faster than transcribe.cpp's Q8_0 build. Phone numbers pending.
+- Port diary — phase gates, and the eight bugs a dump-bisect harness had to find before the
+  transcripts came out clean: [docs/COHERE-NANO-PORT.md](docs/COHERE-NANO-PORT.md). Convert it
+  yourself: `tools/convert_cohere.py`.
 
 Full diff against upstream:
 [compare `main`](https://github.com/spelabs-ai/tstt/compare/main...bendtherules:tstt-parakeet-0.6b:main)
