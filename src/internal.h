@@ -178,4 +178,140 @@ void tstt_mel_range_s(const float *window, const float *fb, const float *audio, 
 void tstt_mel_normalize(float *mel, int T, int nmel);
 void tstt_frontend_init(void);
 
+/* Tensor directory entry of the on-disk format (the loader in model.c writes and validates these). */
+#pragma pack(push, 1)
+typedef struct {
+    char name[64];
+    uint32_t dtype, ndim, shape[4], group, pad;
+    uint64_t offset, nbytes, scale_offset, scale_nbytes;
+} tdir_t;
+#pragma pack(pop)
+typedef char tdir_size_check[sizeof(tdir_t) == 128 ? 1 : -1];
+
+/* ------------------------------------------------------------------ model / session types
+ * Shared by model.c (loader / parakeet path) and aed.c (cohere_v2 path); the public API keeps them opaque. */
+#define MAXL 32      /* max layers */
+#define MAX_KSZ 255  /* max depthwise kernel size */
+#define MAX_DUR 16   /* TDT: max number of duration outputs */
+enum { SUB_STRIDING = 0, SUB_DW_STRIDING = 1 }; /* hparams[13]: subsampling type */
+enum { VER_CTC = 1, VER_TDT = 2, VER_AED = 3 }; /* file version: CTC parakeet, hybrid TDT, cohere_v2 AED */
+
+typedef struct { const float *g, *b; } ln_t;
+typedef struct { mat_t w; const float *b; } lin_t;
+typedef struct {
+    ln_t ffn_ln[2], att_ln, conv_ln, out_ln;
+    lin_t ffn1[2], ffn2[2], q, k, v, o, pw1, pw2;
+    mat_t pos;
+    const float *u, *vb, *dw_w, *dw_b;
+} layer_t;
+
+/* cohere_v2 (version 3) encoder block: RMSNorm gains (no beta), SwiGLU macaron FFNs, RoPE attention with
+ * per-head q/k norm gains, BN-folded depthwise conv. See docs/COHERE-TSTT-FORMAT.md. */
+typedef struct {
+    const float *nff1, *natt, *nconv, *nff2; /* RMSNorm gains [d] */
+    lin_t gate1, up1, down1, gate2, up2, down2;
+    lin_t q, k, v, o;       /* o biased; q pre-scaled by 1/sqrt(hd) at convert time */
+    const float *qn, *kn;   /* per-head q/k norm gains [hd] */
+    lin_t pw1, pw2;
+    const float *dww, *dwb; /* depthwise conv, BN folded at convert time: [ksz][d] + [d] */
+} clayer_t;
+
+/* cohere_v2 decoder block: pre-RMSNorm GQA self-attention (RoPE), full-MHA cross-attention (no RoPE),
+ * SwiGLU MLP. All projections bias-free. */
+typedef struct {
+    const float *ns, *nc, *nf;          /* pre-norm gains [D] */
+    lin_t sq, sk, sv, so;              /* GQA: q [H*hd][D], k/v [Hkv*hd][D], o [D][H*hd] */
+    const float *sqn, *skn;             /* per-head q/k norm gains [hd] */
+    lin_t cq, ck, cv, co;              /* cross-attn over enc_dec_proj output */
+    const float *cqn, *ckn;
+    lin_t fg, fu, fd;                  /* SwiGLU FFN [dec_d_ff][D] x2 + [D][dec_d_ff] */
+} cdec_t;
+
+struct tstt_model {
+    /* hparams */
+    int n_layers, d, H, dff, ksz, n_vocab, nmel; /* nmel: front-end bins, hparams[5] */
+    int sub_type, C; /* subsampling: SUB_STRIDING (C == d) or SUB_DW_STRIDING; C = subsampling conv channels */
+    int pad_reflect; /* front-end edge padding: 1 reflect (NeMo default, parakeet), 0 constant zeros (cohere_v2) */
+    int sub_silu;    /* subsampling stage activation: 0 ReLU (parakeet), 1 SiLU (cohere_v2) */
+    /* cohere_v2 (version 3). Everything except the front-end / subsampling tensors above. */
+    int aed;
+    int version;
+    clayer_t CL[MAXL];
+    cdec_t CD[8];
+    int dl, D, dH, dHkv, dhd, ddff, dmaxpos; /* decoder: layers, d_model, heads, kv heads, head_dim, d_ff, max pos */
+    int enc_hd, enc_maxpos;
+    float dec_eps, enc_eps, dec_theta, enc_theta;
+    mat_t dec_embed;              /* tied LM head [vocab][D], no bias */
+    const float *enc_final, *dec_final; /* final RMSNorm gains [d] / [D] */
+    lin_t encdec;                 /* encoder->decoder projection [D][d], no bias */
+    int start_id, eos_id, pad_id, gen_max;
+    int n_prompt_pre, prompt_pre[16];
+    int n_styles, style_id[4], def_style, style_sel; char style_name[4][16];
+    int n_langs, lang_id[16], auto_lang, lang_sel; char lang_code[16][8];
+    /* options and derived state */
+    int flags;
+    int no_wsum;     /* loading a head this run will not use: no row sums (they would page in its weights at load) */
+    const tstt_kernels *k;
+    int n_f32, n_f16, n_i8, n_q4, n_q4g16, n_q4g32, n_q4other; /* weight matrices by storage type */
+    int n_file_wsum; /* int8 matrices whose row sums (mat_t.wsum) come from the file */
+    int file_wsum;   /* the file has at least one "<matrix>.ws" tensor (only then is one looked up per matrix) */
+    int quantized;   /* any GEMM weights run in int8 */
+    int attn_q8;     /* int8 attention products */
+    int ffn_fused;   /* FFN weights int8: linear1 -> SiLU -> quantize in row strips (tstt_gemm_silu_quant) */
+    int err;         /* sticky error flag (load: validation; transcribe: allocation) */
+    /* storage */
+    const uint8_t *base;
+    size_t size;
+    int mapped;
+    int fd;       /* the mapped file during tstt_load (int4 data is read with pread, never mapped in), else -1 */
+    void **owned; /* heap blocks to free (unpacked int4 weights etc.) */
+    int n_owned;
+    const tdir_t *dir;
+    int n_tensors;
+    /* weights */
+    const float *window, *fb, *c0_w, *c0_b;
+    lin_t c2, sub_out, dec;
+    const float *dw_w[2], *dw_b[2]; /* dw_striding: depthwise 3x3 stride-2 stages, [kh*3+kw][c] */
+    lin_t pw[2];                    /* dw_striding: pointwise 1x1 C->C after each depthwise stage */
+    layer_t L[MAXL];
+    const char **vocab;
+    /* TDT head (format version 2): prediction LSTM with hidden size tH, joint with hidden size tJ. tdt = decode with it */
+    int tdt, tH, tJ, max_sym, n_dur, dur[MAX_DUR];
+    mat_t t_gx, t_whh;        /* [V+1][4H] input-gate table (embedding @ W_ih^T + biases), [4H][H] recurrent weights */
+    /* Optional second prediction LSTM layer (NeMo pred_rnn_layers = 2, e.g. parakeet-tdt-0.6b-v2). Present iff the
+     * file has tdt.l2.whh.w; t_layers is 1 or 2 and old files keep decoding exactly as before. */
+    int t_layers;
+    mat_t t_whh2, t_l2w;
+    const float *t_l2b;
+    lin_t t_pred, t_enc, t_out; /* joint: [J][H], [J][d], [V+1+n_dur][J] */
+    /* default session state for tstt_transcribe() / tstt_set_threads(); immutable model can also be shared by
+     * multiple independent tstt_state instances concurrently */
+    struct tstt_state *def;
+#ifndef TSTT_NO_STDIO
+    char dump_dir[512];
+    char info[384];
+#endif
+};
+
+struct tstt_state {
+    const struct tstt_model *m;
+    /* execution: main context (pool when threads > 1) and one pool-less context per thread for attention tasks */
+    tstt_ctx ctx;
+    tstt_ctx *tctx;
+    int nthreads;
+    int err; /* per-call error flag (allocation failure) */
+    /* Position-row cache (int8 attention). Built by the first utterance longer than pc_T (up to POS_CACHE_BYTES). */
+    int pc_T;
+    size_t pc_bytes;
+    int8_t *pc_q;
+    float *pc_s;
+    int32_t *pc_sum;
+    uint8_t *arena; /* per-utterance work memory, kept between calls (or caller-provided when arena_ext != 0) */
+    size_t arena_cap;
+    int arena_ext;
+};
+
+/* aed.c: the cohere_v2 (format version 3) encoder-decoder path. Dispatched from tstt_transcribe_state. */
+int tstt_cohere_state(const struct tstt_model *m, struct tstt_state *st, const float *audio, int n_samples, char *out, size_t out_cap);
+
 #endif

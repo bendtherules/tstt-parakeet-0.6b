@@ -28,7 +28,8 @@
 #define HOP 160
 #define WIN 400
 #define HDR_SIZE 76  /* 'TSTT' + version + n_tensors + 16 hparams */
-enum { SUB_STRIDING = 0, SUB_DW_STRIDING = 1 }; /* hparams[13] */
+/* SUB_* / VER_* enums live in internal.h (shared with aed.c). */
+
 
 #ifdef TSTT_PROFILE /* coarse per-stage timers, printed at exit */
 #include <time.h>
@@ -46,91 +47,6 @@ static void prof_dump(void) { double s = 0; for (int i = 0; i < NPROF; i++) s +=
 #endif
 enum { DT_F32 = 0, DT_I8 = 1, DT_Q4 = 2, DT_BYTES = 3, DT_F16 = 4 };
 
-#pragma pack(push, 1)
-typedef struct {
-    char name[64];
-    uint32_t dtype, ndim, shape[4], group, pad;
-    uint64_t offset, nbytes, scale_offset, scale_nbytes;
-} tdir_t;
-#pragma pack(pop)
-typedef char tdir_size_check[sizeof(tdir_t) == 128 ? 1 : -1];
-
-typedef struct { const float *g, *b; } ln_t;
-typedef struct { mat_t w; const float *b; } lin_t;
-typedef struct {
-    ln_t ffn_ln[2], att_ln, conv_ln, out_ln;
-    lin_t ffn1[2], ffn2[2], q, k, v, o, pw1, pw2;
-    mat_t pos;
-    const float *u, *vb, *dw_w, *dw_b;
-} layer_t;
-
-struct tstt_model {
-    /* hparams */
-    int n_layers, d, H, dff, ksz, n_vocab, nmel; /* nmel: front-end bins, hparams[5] */
-    int sub_type, C; /* subsampling: SUB_STRIDING (C == d) or SUB_DW_STRIDING; C = subsampling conv channels */
-    int pad_reflect; /* front-end edge padding: 1 reflect (NeMo default, parakeet), 0 constant zeros (cohere_v2) */
-    /* options and derived state */
-    int flags;
-    int no_wsum;     /* loading a head this run will not use: no row sums (they would page in its weights at load) */
-    const tstt_kernels *k;
-    int n_f32, n_f16, n_i8, n_q4, n_q4g16, n_q4g32, n_q4other; /* weight matrices by storage type */
-    int n_file_wsum; /* int8 matrices whose row sums (mat_t.wsum) come from the file */
-    int file_wsum;   /* the file has at least one "<matrix>.ws" tensor (only then is one looked up per matrix) */
-    int quantized;   /* any GEMM weights run in int8 */
-    int attn_q8;     /* int8 attention products */
-    int ffn_fused;   /* FFN weights int8: linear1 -> SiLU -> quantize in row strips (tstt_gemm_silu_quant) */
-    int err;         /* sticky error flag (load: validation; transcribe: allocation) */
-    /* storage */
-    const uint8_t *base;
-    size_t size;
-    int mapped;
-    int fd;       /* the mapped file during tstt_load (int4 data is read with pread, never mapped in), else -1 */
-    void **owned; /* heap blocks to free (unpacked int4 weights etc.) */
-    int n_owned;
-    const tdir_t *dir;
-    int n_tensors;
-    /* weights */
-    const float *window, *fb, *c0_w, *c0_b;
-    lin_t c2, sub_out, dec;
-    const float *dw_w[2], *dw_b[2]; /* dw_striding: depthwise 3x3 stride-2 stages, [kh*3+kw][c] */
-    lin_t pw[2];                    /* dw_striding: pointwise 1x1 C->C after each depthwise stage */
-    layer_t L[MAXL];
-    const char **vocab;
-    /* TDT head (format version 2): prediction LSTM with hidden size tH, joint with hidden size tJ. tdt = decode with it */
-    int tdt, tH, tJ, max_sym, n_dur, dur[MAX_DUR];
-    mat_t t_gx, t_whh;        /* [V+1][4H] input-gate table (embedding @ W_ih^T + biases), [4H][H] recurrent weights */
-    /* Optional second prediction LSTM layer (NeMo pred_rnn_layers = 2, e.g. parakeet-tdt-0.6b-v2). Present iff the
-     * file has tdt.l2.whh.w; t_layers is 1 or 2 and old files keep decoding exactly as before. */
-    int t_layers;
-    mat_t t_whh2, t_l2w;
-    const float *t_l2b;
-    lin_t t_pred, t_enc, t_out; /* joint: [J][H], [J][d], [V+1+n_dur][J] */
-    /* default session state for tstt_transcribe() / tstt_set_threads(); immutable model can also be shared by
-     * multiple independent tstt_state instances concurrently */
-    tstt_state *def;
-#ifndef TSTT_NO_STDIO
-    char dump_dir[512];
-    char info[384];
-#endif
-};
-
-struct tstt_state {
-    const tstt_model *m;
-    /* execution: main context (pool when threads > 1) and one pool-less context per thread for attention tasks */
-    tstt_ctx ctx;
-    tstt_ctx *tctx;
-    int nthreads;
-    int err; /* per-call error flag (allocation failure) */
-    /* Position-row cache (int8 attention). Built by the first utterance longer than pc_T (up to POS_CACHE_BYTES). */
-    int pc_T;
-    size_t pc_bytes;
-    int8_t *pc_q;
-    float *pc_s;
-    int32_t *pc_sum;
-    uint8_t *arena; /* per-utterance work memory, kept between calls (or caller-provided when arena_ext != 0) */
-    size_t arena_cap;
-    int arena_ext;
-};
 
 /* Tiny stdio-free tensor name builder (avoids pulling printf_core when TSTT_NO_STDIO is set). */
 static char *nm_put(char *p, char *end, const char *s) {
@@ -454,15 +370,123 @@ static void load_tdt(tstt_model *m) {
 }
 #endif
 
+/* Weight-only linear (bias-free projections: cohere_v2 attention / MLP). b stays NULL and the GEMM treats it
+ * accordingly. */
+static lin_t LINW(tstt_model *m, const char *prefix, int N, int K) {
+    char a[128];
+    nm_join(a, sizeof a, prefix, ".w");
+    lin_t l;
+    l.w = MAT(m, a, N, K);
+    l.b = NULL;
+    return l;
+}
+
+/* cohere_v2 (version 3): parse aed.cfg and load the encoder blocks, the AED decoder and the tied head. The cfg
+ * blob is untrusted: every read is bounds-checked against the tensor size and a malformed file fails the load
+ * (never reads past the buffer, never crashes). Layout contract: docs/COHERE-TSTT-FORMAT.md. */
+static void load_aed(tstt_model *m) {
+    const tdir_t *c = find(m, "aed.cfg");
+    if (!c || c->dtype != DT_BYTES || c->nbytes < 92) { fail(m, "missing or bad aed.cfg"); return; }
+    const uint8_t *p = m->base + c->offset, *end = p + c->nbytes;
+    int bad = 0;
+/* Bounded little-endian readers. On truncation they set `bad` and stop advancing p; the tail check rejects the
+ * file, so a short cfg can never be interpreted as valid values. */
+#define RD_U8(v)  do { if (p + 1 > end) { bad = 1; v = 0; } else { v = *p++; } } while (0)
+#define RD_U32(v) do { if (p + 4 > end) { bad = 1; v = 0; } else { memcpy(&v, p, 4); p += 4; } } while (0)
+#define RD_F32(v) do { if (p + 4 > end) { bad = 1; v = 0; } else { memcpy(&v, p, 4); p += 4; } } while (0)
+#define RD_STR(dst) do { uint8_t l = 0; if (p + 1 > end) { bad = 1; } else l = *p++; \
+                         if (!bad && (p + l > end || l >= sizeof dst)) { bad = 1; l = 0; } \
+                         if (!bad) { memcpy(dst, p, l); dst[l] = 0; p += l; } else dst[0] = 0; } while (0)
+    uint8_t ver = 0, pad_refl = 1, npre = 0, nst = 0, nlg = 0, defst = 0;
+    uint32_t vocab = 0, start = 0, eos = 0, pad = 0, genmax = 0, autolang = 0;
+    RD_U8(ver);
+    RD_U32(m->dl); RD_U32(m->D); RD_U32(m->dH); RD_U32(m->dHkv); RD_U32(m->dhd); RD_U32(m->ddff);
+    RD_F32(m->dec_eps); RD_F32(m->dec_theta); RD_U32(m->dmaxpos);
+    RD_U32(m->enc_hd); RD_F32(m->enc_eps); RD_F32(m->enc_theta); RD_U32(m->enc_maxpos);
+    RD_U32(vocab); RD_U32(start); RD_U32(eos); RD_U32(pad); RD_U32(genmax);
+    RD_U8(pad_refl); RD_U8(npre);
+    for (int i = 0; i < (int)npre && !bad; i++) RD_U32(m->prompt_pre[i]);
+    RD_U8(nst);
+    for (int i = 0; i < (int)nst && !bad; i++) { RD_STR(m->style_name[i]); RD_U32(m->style_id[i]); }
+    RD_U8(nlg);
+    for (int i = 0; i < (int)nlg && !bad; i++) { RD_STR(m->lang_code[i]); RD_U32(m->lang_id[i]); }
+    RD_U32(autolang);
+    RD_U8(defst);
+#undef RD_U8
+#undef RD_U32
+#undef RD_F32
+#undef RD_STR
+    if (bad || ver != 1) { fail(m, "aed.cfg: unsupported or truncated (version %u, %zu bytes)", (unsigned)ver, (size_t)c->nbytes); return; }
+    if (m->dl < 1 || m->dl > 8 || m->D < 16 || m->D > 4096 || m->D % 4 || m->dH < 1 || m->dH > 64 || m->dHkv < 1 ||
+        m->dHkv > m->dH || m->dhd < 8 || m->dhd % 8 || m->ddff < 4 || m->ddff > 65536 || m->dmaxpos < 16 ||
+        m->dec_eps <= 0.f || m->dec_theta <= 0.f || m->enc_eps <= 0.f || m->enc_theta <= 0.f ||
+        m->enc_hd < 8 || m->enc_hd % 8 || m->enc_hd != m->d / m->H || (int)vocab != m->n_vocab ||
+        (int)start >= m->n_vocab || (int)eos >= m->n_vocab || genmax < 8 || genmax > 4096 ||
+        (int)autolang >= m->n_vocab || npre > 16 || nst < 1 || nst > 4 || (int)defst >= (int)nst || nlg > 16) {
+        fail(m, "aed.cfg: values out of range"); return;
+    }
+    m->n_prompt_pre = (int)npre;
+    m->n_styles = (int)nst; m->def_style = defst; m->style_sel = -1; /* -1: the file's default style */
+    m->n_langs = (int)nlg; m->auto_lang = (int)autolang; m->lang_sel = -1; /* -1: auto */
+    m->start_id = (int)start; m->eos_id = (int)eos; m->pad_id = (int)pad; m->gen_max = (int)genmax;
+    m->sub_silu = 1;
+    m->pad_reflect = pad_refl; /* 0: the reference's constant-zero STFT edge padding */
+    const int d = m->d, dff = m->dff, ksz = m->ksz, ehd = m->enc_hd;
+    for (int i = 0; i < m->n_layers && !m->err; i++) {
+        clayer_t *l = &m->CL[i];
+        char pre[96];
+        char *pp = nm_put(nm_u32(nm_put(pre, pre + sizeof pre, "l"), pre + sizeof pre, (unsigned)i), pre + sizeof pre, ".");
+#define P(s) (nm_put(pp, pre + sizeof pre, s), pre)
+        l->nff1 = F32(m, P("norm_ff1.w"), (uint64_t)d, 0);
+        l->gate1 = LIN(m, P("ff1.gate"), dff, d); l->up1 = LIN(m, P("ff1.up"), dff, d); l->down1 = LIN(m, P("ff1.down"), d, dff);
+        l->natt = F32(m, P("norm_attn.w"), (uint64_t)d, 0);
+        l->q = LINW(m, P("attn.q"), d, d); l->k = LINW(m, P("attn.k"), d, d); l->v = LINW(m, P("attn.v"), d, d);
+        l->o = LIN(m, P("attn.o"), d, d);
+        l->qn = F32(m, P("attn.qn.w"), (uint64_t)ehd, 0); l->kn = F32(m, P("attn.kn.w"), (uint64_t)ehd, 0);
+        l->nconv = F32(m, P("norm_conv.w"), (uint64_t)d, 0);
+        l->pw1 = LIN(m, P("conv.pw1"), 2 * d, d);
+        l->dww = F32(m, P("conv.dw.w"), (uint64_t)ksz * d, 0); l->dwb = F32(m, P("conv.dw.b"), (uint64_t)d, 0);
+        l->pw2 = LIN(m, P("conv.pw2"), d, d);
+        l->nff2 = F32(m, P("norm_ff2.w"), (uint64_t)d, 0);
+        l->gate2 = LIN(m, P("ff2.gate"), dff, d); l->up2 = LIN(m, P("ff2.up"), dff, d); l->down2 = LIN(m, P("ff2.down"), d, dff);
+#undef P
+    }
+    m->enc_final = F32(m, "enc.final.w", (uint64_t)d, 0);
+    m->encdec = LINW(m, "encdec", m->D, d);
+    const int D = m->D, dhd = m->dhd, qk = m->dH * dhd, kv = m->dHkv * dhd, dff2 = m->ddff;
+    if ((int64_t)qk != D || m->D % m->dH) { fail(m, "aed.cfg: D/H/head_dim mismatch"); return; }
+    for (int i = 0; i < m->dl && !m->err; i++) {
+        cdec_t *l = &m->CD[i];
+        char pre[96];
+        char *pp = nm_put(nm_u32(nm_put(pre, pre + sizeof pre, "d"), pre + sizeof pre, (unsigned)i), pre + sizeof pre, ".");
+#define P(s) (nm_put(pp, pre + sizeof pre, s), pre)
+        l->ns = F32(m, P("ns.w"), (uint64_t)D, 0);
+        l->sq = LINW(m, P("sq"), qk, D); l->sk = LINW(m, P("sk"), kv, D); l->sv = LINW(m, P("sv"), kv, D); l->so = LINW(m, P("so"), D, qk);
+        l->sqn = F32(m, P("sqn.w"), (uint64_t)dhd, 0); l->skn = F32(m, P("skn.w"), (uint64_t)dhd, 0);
+        l->nc = F32(m, P("nc.w"), (uint64_t)D, 0);
+        l->cq = LINW(m, P("cq"), qk, D); l->ck = LINW(m, P("ck"), qk, D); l->cv = LINW(m, P("cv"), qk, D); l->co = LINW(m, P("co"), D, qk);
+        l->cqn = F32(m, P("cqn.w"), (uint64_t)dhd, 0); l->ckn = F32(m, P("ckn.w"), (uint64_t)dhd, 0);
+        l->nf = F32(m, P("nf.w"), (uint64_t)D, 0);
+        l->fg = LINW(m, P("fg"), dff2, D); l->fu = LINW(m, P("fu"), dff2, D); l->fd = LINW(m, P("fd"), D, dff2);
+#undef P
+    }
+    m->dec_final = F32(m, "dec.final.w", (uint64_t)D, 0);
+    m->dec_embed = MAT(m, "dec.embed.w", m->n_vocab, D);
+}
+
 static tstt_model *init(tstt_model *m, int flags) {
     const uint8_t *b = m->base;
     m->flags = flags;
     m->pad_reflect = 1; /* v1/v2 files are all NeMo-reflect; the v3 AED loader overrides from aed.cfg */
+    m->sub_silu = 0;   /* v1/v2 subsampling activates with ReLU; cohere_v2 uses SiLU (set in load_aed) */
     m->k = tstt_pick_kernels(flags);
     if (m->size < HDR_SIZE || memcmp(b, "TSTT", 4) != 0) { LOG_ERR("tstt: bad magic or truncated header\n"); tstt_free(m); return NULL; }
     uint32_t hdr[18];
     memcpy(hdr, b + 4, sizeof hdr);
-    if (hdr[0] != 1 && hdr[0] != 2) { LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
+    if (hdr[0] != VER_CTC && hdr[0] != VER_TDT && hdr[0] != VER_AED) {
+        LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL;
+    }
+    m->version = (int)hdr[0];
     if (hdr[1] < 1 || hdr[1] > (m->size - HDR_SIZE) / sizeof(tdir_t)) { LOG_ERR("tstt: bad tensor count %u\n", hdr[1]); tstt_free(m); return NULL; }
     m->n_tensors = (int)hdr[1];
     const uint32_t *hp = hdr + 2;
@@ -472,8 +496,8 @@ static tstt_model *init(tstt_model *m, int flags) {
     m->sub_type = (int)hp[13]; m->C = (int)hp[11];
     m->tH = (int)hp[14]; m->tJ = (int)hp[15];
     /* version 1: CTC head only (hp[14] = hp[15] = 0); version 2: also a TDT head with hidden sizes hp[14], hp[15] */
-    const int tdt_ok = hdr[0] == 1 ? hp[14] == 0 && hp[15] == 0
-                     : hp[14] >= 16 && hp[14] <= 4096 && hp[14] % 16 == 0 && hp[15] >= 16 && hp[15] <= 4096 && hp[15] % 16 == 0;
+    const int tdt_ok = hdr[0] == VER_TDT ? hp[14] >= 16 && hp[14] <= 4096 && hp[14] % 16 == 0 && hp[15] >= 16 && hp[15] <= 4096 && hp[15] % 16 == 0
+                     : hp[14] == 0 && hp[15] == 0; /* CTC-only v1 and AED v3 carry no TDT head */
     const int sub_ok = hp[13] == SUB_STRIDING ? hp[11] == hp[1]
                      : hp[13] == SUB_DW_STRIDING && hp[11] >= 16 && hp[11] <= 4096 && hp[11] % 16 == 0;
     if (!sub_ok || !tdt_ok || hp[0] < 1 || hp[0] > MAXL || hp[1] < 4 || hp[1] > 4096 || hp[1] % 4 || hp[2] < 1 || hp[2] > hp[1] ||
@@ -521,6 +545,13 @@ static tstt_model *init(tstt_model *m, int flags) {
 #else
     m->no_wsum = m->tH && !(flags & TSTT_FLAG_CTC); /* TDT decoding: the CTC head is not used */
 #endif
+    if (m->version == VER_AED) {
+        /* cohere_v2: no CTC matrix and no TDT head; the encoder blocks, AED decoder and prompt config all
+         * come from load_aed. The shared front-end / subsampling tensors above are already loaded. */
+        m->aed = 1;
+        m->no_wsum = 0;
+        load_aed(m);
+    } else {
     m->dec = LIN(m, "dec", V, d);
     m->no_wsum = 0;
     for (int i = 0; i < m->n_layers && !m->err; i++) {
@@ -546,6 +577,8 @@ static tstt_model *init(tstt_model *m, int flags) {
     if (m->tH) load_tdt(m);
     m->no_wsum = 0;
 #endif
+    }
+    m->no_wsum = 0;
     const tdir_t *vt = find(m, "vocab");
     if (!vt || vt->dtype != DT_BYTES || vt->ndim != 1) fail(m, "missing vocab");
     if (m->err) { tstt_free(m); return NULL; }
@@ -564,9 +597,10 @@ static tstt_model *init(tstt_model *m, int flags) {
         s = z + 1;
     }
     m->attn_q8 = m->quantized && !(flags & TSTT_FLAG_F32_ATTENTION);
-    m->ffn_fused = 1;
-    for (int i = 0; i < m->n_layers; i++)
-        for (int j = 0; j < 2; j++) m->ffn_fused &= tstt_gemm_q8(&m->L[i].ffn1[j].w) && tstt_gemm_q8(&m->L[i].ffn2[j].w);
+    m->ffn_fused = !m->aed; /* the fused silu-FFN strip is the parakeet path; cohere_v2's SwiGLU FFN runs plainly */
+    if (!m->aed)
+        for (int i = 0; i < m->n_layers; i++)
+            for (int j = 0; j < 2; j++) m->ffn_fused &= tstt_gemm_q8(&m->L[i].ffn1[j].w) && tstt_gemm_q8(&m->L[i].ffn2[j].w);
     tstt_frontend_init();
     m->def = tstt_state_new(m);
     if (!m->def) { tstt_free(m); return NULL; }
@@ -583,10 +617,13 @@ static tstt_model *init(tstt_model *m, int flags) {
     else snprintf(wdesc, sizeof wdesc, "%s", m->n_i8 ? "int8 per-channel" : "f32");
     if (m->n_file_wsum) snprintf(wdesc + strlen(wdesc), sizeof wdesc - strlen(wdesc), " (row sums from file: %d)", m->n_file_wsum);
     char head[64];
-    if (m->tdt) snprintf(head, sizeof head, "tdt(pred=%d,joint=%d,durations=%d)", m->tH, m->tJ, m->n_dur);
+    if (m->aed)
+        snprintf(head, sizeof head, "aed(gqa %d/%d, hd %d, %d tok cap)", m->dH, m->dHkv, m->dhd, m->gen_max);
+    else if (m->tdt) snprintf(head, sizeof head, "tdt(pred=%d,joint=%d,durations=%d)", m->tH, m->tJ, m->n_dur);
     else snprintf(head, sizeof head, "ctc%s", m->tH ? " (file also has tdt)" : "");
     snprintf(m->info, sizeof m->info, "%s L=%d d=%d H=%d ff=%d k=%d vocab=%d head=%s weights=%s%s attention=%s kernels=%s%s",
-             m->sub_type == SUB_STRIDING ? "conformer" : "fastconformer", m->n_layers, m->d, m->H, m->dff, m->ksz, m->n_vocab, head, wdesc, (flags & TSTT_FLAG_DEQUANT) ? " (dequantized to f32)" : "",
+             m->sub_type == SUB_STRIDING ? "conformer" : (m->aed ? "cohere_v2" : "fastconformer"), m->n_layers, m->d, m->H,
+             m->dff, m->ksz, m->n_vocab, head, wdesc, (flags & TSTT_FLAG_DEQUANT) ? " (dequantized to f32)" : "",
              m->attn_q8 ? "int8" : "f32", m->k->name, tstt_gemm_backend());
 #endif
     return m;
@@ -1368,6 +1405,7 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
 #else
     const int want_dump = m->dump_dir[0] != 0;
 #endif
+    if (m->aed) return tstt_cohere_state(m, st, audio, n_samples, out, out_cap);
     layout_t lo;
     const int lr = calc_layout(m, n_samples, st->nthreads, st->pc_T, want_dump, &lo);
     if (lr <= 0) return lr;

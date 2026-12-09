@@ -80,6 +80,14 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
 int tstt_set_threads(tstt_model *m, int n);
 int tstt_get_threads(const tstt_model *m);
 
+/* cohere_v2 models (files written as format version 3): transcript language and style. Both persist on the model
+ * and apply to every later tstt_transcribe* call on its default state (and to tstt_transcribe_state sessions, which
+ * read them at call time). language: one of the file's codes (tstt_info lists them) or "auto" (the model's
+ * language-detection token; the card warns detection is unreliable under ~4 s of audio). style: one of the file's
+ * names, typically "verbatim" or "clean". Returns 0, or -1 on an unknown code/name or a non-version-3 model. */
+int tstt_set_language(tstt_model *m, const char *code_or_auto);
+int tstt_set_style(tstt_model *m, const char *name);
+
 /* Debug: if set, intermediate activations are written as raw float32 files into this directory
  * (mel.f32 [T][80], sub.f32 [T'][d], l00..lNN.f32 [T'][d], logits.f32 [T'][V+1]). */
 void tstt_set_dump_dir(tstt_model *m, const char *dir);

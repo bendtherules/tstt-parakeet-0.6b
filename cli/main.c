@@ -64,7 +64,7 @@ static int run(tstt_model *m, const char *id, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const char *model = NULL, *list = NULL, *dumpdir = NULL;
+    const char *model = NULL, *list = NULL, *dumpdir = NULL, *lang = NULL, *style = NULL;
     int first = argc, flags = 0, threads = 1;
     if (argc > 1 && !strcmp(argv[1], "serve")) return tstt_serve_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version"))) { printf("tstt %s\n", TSTT_VERSION); return 0; }
@@ -72,6 +72,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
         else if (!strcmp(argv[i], "-l") && i + 1 < argc) list = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dumpdir = argv[++i];
+        else if (!strcmp(argv[i], "--lang") && i + 1 < argc) lang = argv[++i];
+        else if (!strcmp(argv[i], "--style") && i + 1 < argc) style = argv[++i];
         else if (!strcmp(argv[i], "--q4-grouped")) flags |= TSTT_FLAG_Q4_GROUPED;
         else if (!strcmp(argv[i], "--attn-f32")) flags |= TSTT_FLAG_F32_ATTENTION;
         else if (!strcmp(argv[i], "--baseline")) flags |= TSTT_FLAG_BASELINE_KERNELS;
@@ -99,6 +101,8 @@ int main(int argc, char **argv) {
     if (!m) return 1;
     double tload = now() - t0;
     if (dumpdir) tstt_set_dump_dir(m, dumpdir);
+    if (lang && tstt_set_language(m, lang) != 0) { fprintf(stderr, "tstt: unknown language '%s' (version-3 models only)\n", lang); return 2; }
+    if (style && tstt_set_style(m, style) != 0) { fprintf(stderr, "tstt: unknown style '%s' (version-3 models only)\n", style); return 2; }
     if (threads > 1) threads = tstt_set_threads(m, threads);
     int err = 0;
     if (list) {
