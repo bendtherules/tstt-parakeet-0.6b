@@ -20,3 +20,6 @@ base-bin/
 
 # release builds (tools/release.sh)
 dist/
+models-test/
+build-android/
+build-pc/
