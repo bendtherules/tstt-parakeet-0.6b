@@ -1,7 +1,8 @@
 > **This is a fork of [spelabs-ai/tstt](https://github.com/spelabs-ai/tstt).** It adds NVIDIA
-> **Parakeet TDT 0.6B v2** — 128-mel front end, two-layer prediction LSTM — and **Cohere
-> Transcribe 2 Nano** — a 14-language, Apache-2.0 encoder-decoder on format version 4 — plus
-> an Android arm64 build.
+> **Parakeet TDT 0.6B v2** — 128-mel front end, two-layer prediction LSTM — **Cohere
+> Transcribe 2 Nano** — a 14-language, Apache-2.0 encoder-decoder on format version 4 — and
+> **SraVaani 1.0** — 65 Indic languages, MIT, on the existing TDT path — plus an Android
+> arm64 build.
 > [What changed ↓](#what-this-fork-adds) · [Converted model](https://github.com/bendtherules/tstt-parakeet-0.6b/releases/tag/parakeet-0.6b-v2)
 
 <p align="center">
@@ -62,6 +63,24 @@ so the FFN is structurally the parakeet one and needs no new kernels.
 - Port diary — phase gates, and the eight bugs a dump-bisect harness had to find before the
   transcripts came out clean: [docs/COHERE-NANO-PORT.md](docs/COHERE-NANO-PORT.md). Convert it
   yourself: `tools/convert_cohere.py`.
+
+### SraVaani 1.0 — 65 Indic languages (sravaani_tdt)
+
+**SraVaani 1.0** (ARTPARK-IISc, ~430M, 65 Indian languages, **MIT**) is a FastConformer with a
+TDT head — the same family as Parakeet 0.6B — so it runs on the existing format-2 TDT path
+with no engine changes: 17 layers, d=1024, ff=4096, 128-mel front end, a 5000-piece
+SentencePiece vocabulary, a 1×640 prediction LSTM and joint hidden 640.
+
+- **Parity** vs the official TorchScript checkpoint (`model-asr.fp16.ts`) on a FLEURS fixture
+  (12 Bengali + 6 Hindi + 3 English clips plus 74.5 s Bengali long-form):
+  **22/22 transcripts identical, 0/560 words** (f32 engine; scalar and SIMD agree).
+- **Quantization:** per-channel int8 everywhere drifts 1.25% (the TDT head's per-token
+  matrices compound in the greedy loop), so the shipped q8 file keeps the TDT head f32
+  (`--keep-f32 tdt.`, 516 MB) — back to 0/560 words.
+- **Speed** (this x86 box, 4 threads): RTF **0.007** on both a 16 s clip and the 74.5 s
+  long-form — about 4× the same GGUF through parakeet.cpp. Phone numbers pending.
+- Port diary: [docs/SRAVANI-1.0-PORT.md](docs/SRAVANI-1.0-PORT.md). Convert it yourself:
+  `tools/convert.py --gguf sravaani-f16.gguf out.tstt --quant q8 --keep-f32 tdt. --tdt`.
 
 Full diff against upstream:
 [compare `main`](https://github.com/spelabs-ai/tstt/compare/main...bendtherules:tstt-parakeet-0.6b:main)

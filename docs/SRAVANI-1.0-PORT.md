@@ -8,9 +8,9 @@ Goal: run ARTPARK-IISc/SraVaani-1.0 (~430M FastConformer, hybrid TDT-CTC,
 65 Indic languages, MIT) on tstt's int8 engine as untalk's Indic engine.
 Correctness first, then **mobile inference speed** as the success metric.
 
-Status: planned (2026-12-11). Branch `sravaani-port` off `main` (`893ed04`).
-Engine-side only — untalk integration (AsrEngine row, downloader, R2 upload,
-LangID auto-routing design) is a separate later decision.
+Status: Phases 0-6 complete (2026-12-11). Branch `sravaani-port` off `main`
+(`893ed04`). Engine-side only — untalk integration (AsrEngine row, downloader,
+R2 upload, LangID auto-routing design) is a separate later decision.
 
 ## Already validated (2026-12-11, pre-port survey)
 
@@ -67,9 +67,11 @@ Decoder — hybrid TDT-CTC:
 - TDT: 1-layer LSTM prediction (H=640, gate order i,f,g,o as PyTorch), joint
   hidden J from KV (assert `tdt.out.w` rows == V+1+5 == 5006), durations
   [0,1,2,3,4], max_symbols 10, blank 5000
-- CTC: aux head `ctc_decoder.decoder_layers.0` (V+1 × d = 5001) if present in
-  the GGUF; tstt v2 always writes `dec.w`/`dec.b` (zeros if absent)
-- decoding: tstt TDT greedy by default; CTC only as a Phase-4 bench
+- CTC: the release ships TDT-only (`parakeet.arch` = `tdt` in the GGUF, no
+  `ctc_decoder.*` tensors, and the official wrapper only implements the TDT
+  loop); tstt v2 still writes `dec.w`/`dec.b` as zeros (convert.py's TDT-only
+  branch)
+- decoding: tstt TDT greedy (the only released path)
 
 Vocabulary: 5000 SentencePiece pieces (`tokenizer.model` / GGUF
 `parakeet.tokenizer.pieces`); blank id 5000 is not a piece. `put_piece` ▁
@@ -128,8 +130,9 @@ make && build/tstt -m models-test/sravaani-f32.tstt models-test/clips/bn-0.wav
    residue). If it fails: dump both sides (`--dump` vs TorchScript submodules)
    and bisect layer-by-layer with a numpy reconstruction — the cohere
    dump-bisect pattern.
-4. **Decoder head choice** — bench TDT vs CTC (`--ctc`) on the fixture; ship
-   TDT (upstream default) unless CTC is materially equal *and* faster; record.
+4. **Decoder path** — TDT greedy only (no CTC head in the release, see
+   Architecture); confirm the zero CTC matrix never contributes and record the
+   greedy settings (max_symbols 10, durations [0,1,2,3,4]).
 5. **Quantization** — q8 per-channel (house style). Gate: word-diff vs tstt
    f32 ≈ 0 edits on all clips + bn-long; record size + RTF table.
 6. **x86 speed** — paired A/B vs parakeet.cpp q8 GGUF (4 and 12 threads,
@@ -174,10 +177,39 @@ make && build/tstt -m models-test/sravaani-f32.tstt models-test/clips/bn-0.wav
   The untalk app build will be pointed at this checkout once the wiring option
   in "Open decisions" is chosen.
 
+## Phase results (measured)
+
+- **Phase 0 (oracle baseline):** official TorchScript model vs the f16 GGUF mirror
+  through parakeet.cpp: **22/22 clips identical, 0/560 words** — fixture is 12 Bengali
+  + 6 Hindi + 3 English FLEURS clips plus a 74.5 s Bengali long-form. Weights route
+  confirmed; the mirror is provenance-clean (`general.name = …/sravaani.nemo`).
+- **Phase 1 (frontend):** tstt `--dump mel` vs the oracle's `extract_features` on bn-0:
+  1621/1621 frames align; interior max |Δ| 0.011 (median 0.003), and the residual
+  concentrates in the final two frames (the reference's zero-padded tail). The dump is
+  frames-first `[T,128]`, already per-feature normalized.
+- **Phase 2 (converter + loader):** `convert.py --gguf` works (verbatim NeMo names +
+  `parakeet.*` KVs; note gguf's `Tensor.data` is already in NeMo orientation). f32 =
+  1.83 GB / 621 tensors. Full regression suite green: 10,827 kernel checks / 0
+  failures, loader corpus f32/q8/q4/f16 PASS, 65k serve checks, thread bit-identity,
+  segmenter 21/21 — no engine changes were needed for the new file.
+- **Phase 3 (parity):** tstt f32 vs the oracle: **22/22 clips identical, 0/560
+  words.** Scalar and SIMD builds agree (3/3).
+- **Phase 4 (decoder path):** TDT-only confirmed (`parakeet.arch = tdt`, no
+  `ctc_decoder.*` tensors); the zero CTC matrix is written by convert.py's TDT-only
+  branch and never read.
+- **Phase 5 (quantization):** house-style q8 (460 MB) drifts 1.25% (7/560 words) —
+  the TDT head's per-token int8 matrices compound in the autoregressive loop. Keeping
+  the TDT head f32 (`--keep-f32 tdt.`, 516 MB) restores **22/22 identical (0/560)**.
+  Runtime `--attn-f32` is *worse* (1.61%), so int8 attention stays.
+  **Ship config: `--quant q8 --keep-f32 tdt.`**
+- **Phase 6 (x86 speed, 4 threads, this EPYC):** tstt q8-tdtf32 RTF **0.0068** (16.2 s
+  clip) / **0.0071** (74.5 s) vs parakeet.cpp q8 GGUF ~0.027 (2.296 s wall incl. load
+  for 74.5 s) — about 4× faster. tstt f32: RTF 0.027.
+- **Phase 7 (phone):** pending (NDK aarch64 CLI build + device).
+- **Phase 8 (untalk):** pending.
+
 ## Open decisions
 
-- Weights route confirmation (GGUF mirror + TorchScript oracle vs TorchScript
-  tensor extraction) — plan assumes the former.
 - untalk app-side tstt wiring cleanup (env-pointed standalone checkout,
   removal of the stale `third_party/tstt` copy and the dead `.gitmodules`
   stanza) — separate small app change, awaiting a wiring-option decision.
