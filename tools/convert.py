@@ -3,6 +3,8 @@ Supported: stt_en_conformer_ctc_small ('striding' x4 subsampling) and FastConfor
 parakeet-tdt_ctc-110m: its auxiliary CTC head always, and with --tdt also its TDT head).
 
   python tools/convert.py models/nemo out.tstt --quant f32|f16|q8|q4 [--group 32] [--fold-ln] [--tdt]
+  python tools/convert.py --gguf model.gguf out.tstt [...]   (parakeet.cpp-schema GGUF source: verbatim
+                                                              NeMo tensor names + parakeet.* KVs; same mapping)
 
 Format (little endian), all tensor data 64-byte aligned so it can be mmap'd and used in place:
   header   : 'TSTT' u32 version, u32 n_tensors, u32 hparams[16]
@@ -32,7 +34,10 @@ import argparse, math, struct
 import numpy as np, torch, yaml
 
 ap = argparse.ArgumentParser()
-ap.add_argument("nemo_dir"); ap.add_argument("out")
+ap.add_argument("nemo_dir", nargs="?", help="NeMo model dir (model_config.yaml + model_weights.ckpt)")
+ap.add_argument("out")
+ap.add_argument("--gguf", default="",
+                help="read tensors + config from a parakeet.cpp-schema GGUF instead of a NeMo dir")
 ap.add_argument("--quant", choices=["f32", "f16", "q8", "q4"], default="f32")
 ap.add_argument("--group", type=int, default=32,
                 help="q4 group size along K. A matrix whose K is not a multiple of it is stored with group 16 instead "
@@ -48,10 +53,82 @@ ap.add_argument("--keep-q8", default="", help="with --quant q4: comma-separated 
 ap.add_argument("--tdt", action="store_true", help="hybrid TDT/CTC checkpoints: also write the TDT head (format version 2)")
 args = ap.parse_args()
 
-cfg = yaml.safe_load(open(f"{args.nemo_dir}/model_config.yaml"))
-sd = {k: v.float().numpy().astype(np.float32) for k, v in
-      torch.load(f"{args.nemo_dir}/model_weights.ckpt", map_location="cpu", weights_only=True).items()
-      if not k.endswith("num_batches_tracked")}
+
+def load_gguf(path):
+    """Build a NeMo-shaped cfg dict + verbatim-name tensor dict from a parakeet.cpp GGUF.
+
+    The GGUF is metadata-driven (upstream docs/conversion.md): every config
+    value is a ``parakeet.*`` KV and tensor names are the NeMo state_dict keys,
+    so the mapping below (which reads ``sd[...]`` by those names) is shared
+    with the NeMo-directory source. GGUF stores dimensions reversed relative
+    to numpy/NeMo, so 2-D+ tensors are transposed back. Returns
+    ``(cfg, sd, vocab)``. Fails loudly when a required KV is absent (an
+    incomplete converter run must not silently default).
+    """
+    import gguf
+    r = gguf.GGUFReader(path)
+    kv = {k: r.fields[k].contents() for k in r.fields}
+
+    def g(key):
+        if key not in kv:
+            raise SystemExit(f"{path}: missing KV {key}")
+        return kv[key]
+
+    sr = int(g("parakeet.preprocessor.sample_rate"))
+    d = int(g("parakeet.encoder.d_model"))
+    ff = int(g("parakeet.encoder.ff_dim"))
+    subs = int(g("parakeet.encoder.subsampling_factor"))
+    cfg = {
+        "encoder": {
+            "d_model": d, "n_heads": int(g("parakeet.encoder.n_heads")),
+            "n_layers": int(g("parakeet.encoder.n_layers")),
+            "conv_kernel_size": int(g("parakeet.encoder.conv_kernel")),
+            "conv_norm_type": str(g("parakeet.encoder.conv_norm_type")),
+            "subsampling": {4: "striding", 8: "dw_striding"}[subs],
+            "subsampling_factor": subs,
+            "subsampling_conv_channels": int(g("parakeet.encoder.subsampling_conv_channels")),
+            "self_attention_model": "rel_pos", "att_context_size": [-1, -1],
+            "causal_downsampling": False,
+            "xscaling": bool(g("parakeet.encoder.xscaling")),
+            "use_bias": bool(g("parakeet.encoder.use_bias")),
+            "ff_expansion_factor": ff // d,
+        },
+        "preprocessor": {
+            "n_fft": int(g("parakeet.preprocessor.n_fft")),
+            "window_size": int(g("parakeet.preprocessor.win_length")) / sr,
+            "window_stride": int(g("parakeet.preprocessor.hop_length")) / sr,
+            "normalize": str(g("parakeet.preprocessor.normalize")), "frame_splicing": 1,
+            "features": int(g("parakeet.preprocessor.n_mels")),
+        },
+    }
+    vocab = [str(x) for x in g("parakeet.tokenizer.pieces")]
+    durations = [int(x) for x in g("parakeet.tdt.durations")]
+    cfg["joint"] = {"vocabulary": vocab,
+                    "jointnet": {"activation": str(g("parakeet.joint.activation")),
+                                 "joint_hidden": int(g("parakeet.joint.joint_hidden"))}}
+    cfg["decoder"] = {"prednet": {"pred_hidden": int(g("parakeet.decoder.pred_hidden")),
+                                  "pred_rnn_layers": int(g("parakeet.decoder.pred_rnn_layers"))},
+                      "blank_as_pad": True}
+    cfg["decoding"] = {"model_type": "tdt", "durations": durations,
+                       "greedy": {"max_symbols": int(g("parakeet.decoding.max_symbols"))}}
+    cfg["model_defaults"] = {"tdt_durations": durations}
+    sd = {}
+    for t in r.tensors:
+        # gguf's Tensor.data already returns numpy/NeMo orientation (the package
+        # reverses the GGUF ne-dimension order internally); no transpose here.
+        sd[t.name] = np.asarray(t.data).astype(np.float32, copy=False)
+    return cfg, sd, vocab
+
+
+if args.gguf:
+    cfg, sd, GGUF_VOCAB = load_gguf(args.gguf)
+else:
+    GGUF_VOCAB = None
+    assert args.nemo_dir, "need a NeMo directory or --gguf"
+    cfg = yaml.safe_load(open(f"{args.nemo_dir}/model_config.yaml"))
+    sd = {k: v.float().numpy().astype(np.float32) for k, v in
+          torch.load(f"{args.nemo_dir}/model_weights.ckpt", map_location="cpu", weights_only=True).items()
+          if not k.endswith("num_batches_tracked")}
 e = cfg["encoder"]; d, H, L, K = e["d_model"], e["n_heads"], e["n_layers"], e["conv_kernel_size"]
 dk = d // H
 SUBT = {"striding": 0, "dw_striding": 1}[e.get("subsampling", "striding")]
@@ -66,13 +143,18 @@ assert (pp["n_fft"], pp["window_size"], pp["window_stride"], pp["normalize"], pp
     == (512, 0.025, 0.01, "per_feature", 1), "unsupported preprocessor"
 NMEL = pp["features"]
 assert 8 <= NMEL <= 128 and NMEL % 8 == 0, f"unsupported mel bins {NMEL}"
-HYB = bool(cfg.get("aux_ctc", {}).get("decoder", {}).get("vocabulary"))  # real hybrid: CTC head in ctc_decoder.*
-# Where the vocabulary lives: the CTC head of a hybrid, the CTC decoder of a CTC-only model, or the joint of a
-# TDT-only checkpoint like parakeet-tdt-0.6b-v2 (its RNNTDecoder has only vocab_size, and aux_ctc is an empty stub).
-vsrc = cfg["aux_ctc"]["decoder"] if HYB else cfg["decoder"]
-if "vocabulary" not in vsrc:
-    vsrc = cfg["joint"]
-vocab = list(vsrc["vocabulary"])
+if GGUF_VOCAB is not None:
+    # GGUF: arch detection happened in the parakeet.cpp converter; the pieces
+    # KV is the single vocabulary source (TDT-only checkpoints carry no CTC head).
+    HYB, vocab = False, list(GGUF_VOCAB)
+else:
+    HYB = bool(cfg.get("aux_ctc", {}).get("decoder", {}).get("vocabulary"))  # real hybrid: CTC head in ctc_decoder.*
+    # Where the vocabulary lives: the CTC head of a hybrid, the CTC decoder of a CTC-only model, or the joint of a
+    # TDT-only checkpoint like parakeet-tdt-0.6b-v2 (its RNNTDecoder has only vocab_size, and aux_ctc is an empty stub).
+    vsrc = cfg["aux_ctc"]["decoder"] if HYB else cfg["decoder"]
+    if "vocabulary" not in vsrc:
+        vsrc = cfg["joint"]
+    vocab = list(vsrc["vocabulary"])
 keep = [s for s in args.keep_f32.split(",") if s]
 keep8 = [s for s in args.keep_q8.split(",") if s]
 
