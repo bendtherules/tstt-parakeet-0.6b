@@ -19,10 +19,10 @@ import yaml
 class Featurizer(nn.Module):
     """NeMo FilterbankFeatures with the model's config (no dither, pad_to=0, per_feature norm)."""
 
-    def __init__(self):
+    def __init__(self, nmel=80):
         super().__init__()
         self.register_buffer("window", torch.zeros(400))  # hann periodic=False (from checkpoint)
-        self.register_buffer("fb", torch.zeros(1, 80, 257))  # slaney mel (from checkpoint)
+        self.register_buffer("fb", torch.zeros(1, nmel, 257))  # slaney mel (from checkpoint); nmel from the config
         self.n_fft, self.hop, self.win = 512, 160, 400
 
     def forward(self, x):  # x: float32 (L,) in [-1, 1]
@@ -55,7 +55,7 @@ class ConvSubsampling(nn.Module):
 class DwStridingSubsampling(nn.Module):
     """NeMo ConvSubsampling 'dw_striding' (FastConformer): Conv2d(1,C,3,s2,p1), ReLU, then twice
     [depthwise Conv2d(C,C,3,s2,p1,groups=C), pointwise Conv2d(C,C,1), ReLU]; Linear(C*F/8 -> d)."""
-    def __init__(self, d, C, feat_in=80):
+    def __init__(self, d, C, feat_in=80):  # feat_in = mel bins; the Linear input is C * feat_in / 8
         super().__init__()
         self.conv = nn.Sequential(nn.Conv2d(1, C, 3, 2, 1), nn.ReLU(),
                                   nn.Conv2d(C, C, 3, 2, 1, groups=C), nn.Conv2d(C, C, 1), nn.ReLU(),
@@ -150,14 +150,14 @@ def rel_pos_emb(T, d):
 
 
 class Encoder(nn.Module):
-    def __init__(self, n_layers=16, d=176, h=4, ff=4, k=31, subsampling="striding", C=None, xscaling=True):
+    def __init__(self, n_layers=16, d=176, h=4, ff=4, k=31, subsampling="striding", C=None, xscaling=True, feat_in=80):
         super().__init__()
         self.d = d
         self.xscale = math.sqrt(d) if xscaling else 1.0
         if subsampling == "striding":
             self.pre_encode = ConvSubsampling(d)
         elif subsampling == "dw_striding":
-            self.pre_encode = DwStridingSubsampling(d, C)
+            self.pre_encode = DwStridingSubsampling(d, C, feat_in)
         else:
             raise ValueError(f"unsupported subsampling {subsampling}")
         self.layers = nn.ModuleList(ConformerLayer(d, h, ff * d, k) for _ in range(n_layers))
@@ -200,20 +200,30 @@ class ConformerCTC(nn.Module):
         super().__init__()
         e = cfg["encoder"]
         self.hybrid = "aux_ctc" in cfg  # hybrid TDT/RNNT+CTC: use the auxiliary CTC head (ctc_decoder.*)
-        dec_cfg = cfg["aux_ctc"]["decoder"] if self.hybrid else cfg["decoder"]
+        # TDT-only checkpoints (SraVaani-1.5, parakeet-tdt) have no CTC head: their vocabulary is in cfg["joint"].
+        self.tdt_only = not self.hybrid and "vocabulary" not in cfg["decoder"]
+        dec_cfg = cfg["aux_ctc"]["decoder"] if self.hybrid else (cfg["joint"] if self.tdt_only else cfg["decoder"])
         self.vocab = list(dec_cfg["vocabulary"])
         self.blank = len(self.vocab)
         self.preprocessor = nn.Module()
-        self.preprocessor.featurizer = Featurizer()
+        nmel = cfg["preprocessor"]["features"]  # 80 for parakeet-tdt_ctc-110m, 128 for SraVaani-1.5
+        self.preprocessor.featurizer = Featurizer(nmel)
         assert e.get("subsampling_factor", 4) == {"striding": 4, "dw_striding": 8}[e.get("subsampling", "striding")]
         self.encoder = Encoder(e["n_layers"], e["d_model"], e["n_heads"], e["ff_expansion_factor"], e["conv_kernel_size"],
-                               e.get("subsampling", "striding"), e.get("subsampling_conv_channels"), e.get("xscaling", True))
+                               e.get("subsampling", "striding"), e.get("subsampling_conv_channels"), e.get("xscaling", True), nmel)
         dec = Decoder(e["d_model"], self.blank + 1)
         if self.hybrid:
             self.ctc_decoder = dec
             jc, pc = cfg["joint"], cfg["decoder"]["prednet"]
             assert list(jc["vocabulary"]) == self.vocab and cfg["decoder"].get("blank_as_pad", True)
             assert pc.get("pred_rnn_layers", 1) == 1 and jc["jointnet"]["activation"] == "relu"
+            self.durations = list(cfg["model_defaults"]["tdt_durations"])
+            self.max_symbols = cfg["decoding"]["greedy"]["max_symbols"]
+            H, J = pc["pred_hidden"], jc["jointnet"]["joint_hidden"]
+            self.decoder = Prediction(self.blank, H)
+            self.joint = Joint(e["d_model"], H, J, self.blank + 1 + len(self.durations))
+        elif self.tdt_only:
+            jc, pc = cfg["joint"], cfg["decoder"]["prednet"]
             self.durations = list(cfg["model_defaults"]["tdt_durations"])
             self.max_symbols = cfg["decoding"]["greedy"]["max_symbols"]
             H, J = pc["pred_hidden"], jc["jointnet"]["joint_hidden"]
@@ -241,6 +251,8 @@ class ConformerCTC(nn.Module):
             x = layer(x, pe)
             if dump is not None:
                 dump[f"l{i:02d}"] = x
+        if self.tdt_only:
+            return None  # TDT-only: the encoder output is what tdt_greedy needs; there is no CTC logits head
         logits = self.head().decoder_layers(x.t()[None])[0].t()
         if dump is not None:
             dump["logits"] = logits
@@ -298,6 +310,8 @@ def load(nemo_dir):
     cfg = yaml.safe_load(open(f"{nemo_dir}/model_config.yaml"))
     m = ConformerCTC(cfg)
     sd = torch.load(f"{nemo_dir}/model_weights.ckpt", map_location="cpu", weights_only=True)
-    sd = {k: v for k, v in sd.items() if not k.endswith("num_batches_tracked")}
+    # num_batches_tracked is unused at inference; encoder.pos_enc.pe is the NeMo relative-position table, which
+    # this reference computes itself (rel_pos_emb), so it is not a parameter here.
+    sd = {k: v for k, v in sd.items() if not k.endswith("num_batches_tracked") and k != "encoder.pos_enc.pe"}
     m.load_state_dict(sd, strict=True)
     return m.eval()
