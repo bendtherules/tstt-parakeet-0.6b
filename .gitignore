@@ -3,8 +3,7 @@ build/
 *.o
 wasm/*.wasm
 
-# local models, datasets and benchmark outputs (never committed)
-models/
+# local datasets and benchmark outputs (never committed). Models are tracked in Git LFS (see .gitattributes).
 data/
 results/
 
