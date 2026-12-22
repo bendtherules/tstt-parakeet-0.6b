@@ -30,6 +30,17 @@ benchmarks. That needed two engine changes, both upstreamable and both inert for
 - **Two-layer prediction LSTM.** `pred_rnn_layers: 2`; layer 2 reads layer 1's hidden state through an
   optional `tdt.l2.{gx.w,gx.b,whh.w}` triple. Files without those tensors decode exactly as before, so
   the `.tstt` format did not need a version bump.
+- **TDT-only reference.** `ref/conformer_ref.py` loads TDT-only checkpoints (no CTC head). The vocabulary
+  comes from `joint`, and the mel-bin count comes from `preprocessor.features`, so 80- and 128-bin models
+  both load. `tools/tdt_parity.py` now runs on SraVaani-1.5.
+- **SraVaani-1.5 (Indic, TDT).** FastConformer, 17 layers, d 1024, 8 heads, 8× dw_striding subsampling,
+  128 mel bins, 16384-piece vocabulary, TDT durations 0–4. `tools/sravaani15_to_nemo.py` rebuilds a NeMo
+  directory from the official TorchScript export, so `tools/convert.py --tdt` can read it. The q8 file
+  keeps the TDT head in f32 (the same recipe as SraVaani 1.0).
+  - **Measured:** the decoder matches the reference on 11/11 clips. The full pipeline matches on 9/11;
+    the two differences are q8 rounding. Against the official TorchScript model, corpus WER is 0.94%
+    (2 edits in 212 words, 11 clips). That is a small corpus; treat the figure as a sanity check, not a benchmark.
+  - **Model:** `models/sravaani-1.5/sravaani-1.5.q8.tstt`, 674 MB, stored in Git LFS.
 
 Also in this fork: an **Android arm64 build** (NDK CMake + a JNI wrapper, no Python or ONNX at runtime)
 used by the [untalk](https://github.com/bendtherules/untalk-android) dictation app, and a prebuilt int8
